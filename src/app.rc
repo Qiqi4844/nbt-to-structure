@@ -1,0 +1,42 @@
+#include <windows.h>
+
+#define IDD_EDIT 101
+#define IDD_ABOUT 102
+#define IDD_SETTINGS 103
+
+1 24 "app.manifest"
+1 ICON "app.ico"
+
+IDD_EDIT DIALOGEX 0, 0, 236, 56
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "改值"
+FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
+BEGIN
+    LTEXT           "类型要一致：字节 5b、字符串 abc、整型 12", -1, 8, 7, 220, 10
+    EDITTEXT        1001, 8, 21, 220, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON   "确定", IDOK, 126, 40, 50, 14
+    PUSHBUTTON      "取消", IDCANCEL, 180, 40, 48, 14
+END
+
+IDD_ABOUT DIALOGEX 0, 0, 240, 132
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "关于"
+FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
+BEGIN
+    LTEXT           "NBT文本互转结构文件", 100, 14, 12, 200, 12
+    LTEXT           "主作者以及维护：CV彡钻石风伯", -1, 14, 30, 210, 12
+    LTEXT           "副作者：QiQi琪琪", -1, 14, 44, 200, 12
+    LTEXT           "版本 V1.0 · 免费开源（MIT License）", -1, 14, 60, 210, 12
+    LTEXT           "输出：.mcstructure 结构文件", -1, 14, 76, 210, 12
+    LTEXT           "支持基岩版 1.21.130 及以下版本", -1, 14, 90, 210, 12
+    LTEXT           "点击跳转项目仓库（gitee）", 2101, 14, 108, 200, 14, SS_NOTIFY | SS_LEFT
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 250, 58
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+CAPTION "设置"
+FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
+BEGIN
+    LTEXT           "自动识别盒子名字", -1, 10, 12, 200, 12
+    LTEXT           "打开后，输出文件名直接取文本里的 display.Name / CustomName，不用管 TXT 原名；关掉就还原成 TXT 文件名。默认关闭。", -1, 56, 26, 186, 30
+END

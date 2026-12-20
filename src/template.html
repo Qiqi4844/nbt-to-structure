@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111419">
+<title>NBT结构互转</title>
+<style>
+  :root{
+    --bg:#111419; --panel:#171b23; --panel2:#212734; --line:#2a3140;
+    --text:#e5e9f0; --dim:#8b93a7; --accent:#4f9cf0; --accent2:#2a6bc4;
+    --warn:#ffb020; --err:#ff5c5c; --radius:16px;
+    --deep:#0c0f14; --head:#141922;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);overflow-x:hidden;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    font-size:15px;line-height:1.5;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1000px;margin:0 auto;padding:0 14px 40px;overflow:hidden}
+  header{padding:20px 0 4px}
+  h1{font-size:19px;margin:0 0 3px;letter-spacing:.3px}
+  h1 span{color:var(--accent)}
+  .freebadge{display:inline-block;margin-left:8px;padding:2px 9px;border:1px solid #2a6ba8;border-radius:999px;
+    background:#162c42;color:#7cc4ff;font-size:11px;font-weight:600;letter-spacing:.2px;vertical-align:2px}
+  .sub{color:var(--dim);font-size:12.5px}
+
+  .hrow{display:flex;align-items:center;gap:10px}
+  .topbtns{margin-left:auto;display:flex;gap:6px;flex:none}
+  .tbtn{border:1px solid var(--line);background:var(--panel);color:var(--dim);font-size:12px;
+    font-family:inherit;padding:7px 11px;border-radius:10px;cursor:pointer;min-height:32px;line-height:1.1}
+  .tbtn:active{background:var(--panel2);color:var(--text)}
+  /* 模式切换（竖屏：整行两格；横屏/电脑：右上角小段） */
+  .modes{display:flex;gap:6px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:5px;margin-top:14px}
+  .mode{flex:1 1 0;min-width:0;min-height:40px;border:none;border-radius:10px;background:transparent;color:var(--dim);
+    font-size:12.5px;font-weight:600;cursor:pointer;transition:.15s;padding:6px 6px;line-height:1.25;
+    white-space:normal;word-break:break-word;font-family:inherit}
+  .mode.active{background:linear-gradient(180deg,#4f9cf0,#2a6bc4);color:#fff}
+
+  .layout{display:grid;grid-template-columns:minmax(0,1fr);grid-template-areas:"sel" "gen" "tree";gap:12px;margin-top:12px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px;min-width:0}
+  #cardSel{grid-area:sel}
+  #cardGen{grid-area:gen}
+  #cardTree{grid-area:tree}
+  .card h2{font-size:12.5px;color:var(--dim);font-weight:600;margin:0 0 10px;letter-spacing:.5px;
+    display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .card h2 em{font-style:normal;font-weight:400;color:var(--dim);font-size:11.5px}
+  textarea{width:100%;min-height:150px;background:var(--deep);color:var(--text);border:1px solid var(--line);
+    border-radius:12px;padding:12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.6;resize:vertical;
+    min-width:0}
+  textarea:focus{outline:none;border-color:var(--accent2)}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;min-width:0}
+  .btn{flex:1 1 auto;min-width:0;min-height:44px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);
+    color:var(--text);font-size:14px;font-weight:600;padding:0 14px;cursor:pointer;transition:.15s;
+    display:flex;align-items:center;justify-content:center;gap:6px;font-family:inherit}
+  .btn:active{transform:scale(.985)}
+  .btn.primary{background:linear-gradient(180deg,#4f9cf0,#2a6bc4);color:#fff;border-color:transparent;font-size:15px}
+  .btn.ghost{background:transparent}
+  .btn:disabled{opacity:.45}
+  .fileline{display:flex;align-items:center;gap:8px;margin-top:10px;padding:10px 12px;background:var(--deep);
+    border:1px solid var(--line);border-radius:12px;font-size:12.5px;color:var(--dim);min-height:44px;min-width:0}
+  .fileline b{color:var(--text);font-weight:600;word-break:break-all}
+  .fileline .ok{color:var(--accent);flex:none}
+  .namebox.empty .ext{opacity:0}
+  .namebox{display:flex;align-items:center;background:var(--deep);border:1px solid var(--line);border-radius:12px;
+    height:46px;padding:0 12px;gap:6px;min-width:0}
+  .namebox input{flex:1;min-width:0;background:transparent;border:none;outline:none;color:var(--text);
+    font-size:15px;font-family:ui-monospace,Menlo,Consolas,monospace}
+  .namebox .ext{color:var(--dim);font-size:12.5px;flex:none}
+  .genstat{font-size:12.5px;color:var(--dim);margin:10px 0 0;min-height:18px}
+  .genstat b{color:var(--text)}
+  .tree{max-height:min(62vh,620px);overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--deep);padding:6px 4px;min-width:0}
+  .tree.top{max-height:none;overflow:visible;padding:0;border:none;background:transparent}
+  .node>.nkids{display:none}
+  .node.open>.nkids{display:block;padding-left:13px;margin-left:5px;border-left:1px dashed rgba(139,147,167,.28)}
+  .nrow{display:flex;align-items:baseline;gap:7px;padding:4px 8px;border-radius:8px;cursor:default;
+    font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;flex-wrap:wrap}
+  .nrow.has:hover{background:rgba(255,255,255,.05)}
+  .nrow.has{cursor:pointer}
+  .caret{flex:none;width:12px;color:var(--dim);font-size:10px;transition:.15s;display:inline-block;text-align:center}
+  .node.open>.nrow>.caret{transform:rotate(90deg)}
+  .k{color:#9fc7f5;word-break:break-all}
+  .t{color:#6e78a3;font-size:11px;flex:none}
+  .v{color:#dfe3ff;word-break:break-all}
+  .v.str{color:#8fdcab}
+  .v.num{color:#f3c46b}
+  .v.boo{color:#d3a5f0}
+  .v.nul{color:#8b93a7}
+  .entry{border-bottom:1px solid var(--line);padding:8px 8px 8px 0}
+  .entry:last-child{border-bottom:none}
+  .erow{display:flex;align-items:center;gap:7px;font-size:12.5px;font-family:ui-monospace,Menlo,monospace;flex-wrap:wrap}
+  .idx{flex:none;min-width:20px;height:20px;border-radius:6px;background:var(--panel2);color:var(--dim);
+    font-size:11px;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
+  .tag{flex:none;font-size:10.5px;padding:1px 6px;border-radius:5px;font-weight:700}
+  .tag.block{background:rgba(79,156,240,.16);color:#a8cdf7}
+  .tag.entity{background:rgba(87,209,138,.14);color:#8fdcab}
+  .tag.item{background:rgba(243,196,107,.16);color:#f3c46b}
+  .pos{color:var(--dim);font-size:11px}
+  .empty{color:var(--dim);font-size:13px;text-align:center;padding:26px 10px}
+  .warnbox{background:rgba(243,196,107,.07);border:1px solid rgba(243,196,107,.22);color:#e9cb92;
+    border-radius:12px;padding:9px 12px;font-size:12px;margin-top:10px;white-space:pre-wrap}
+  .hint{font-size:11.5px;color:var(--dim);margin-top:10px;line-height:1.6;overflow-wrap:anywhere}
+  .hint code{background:var(--deep);border:1px solid var(--line);border-radius:6px;padding:1px 5px;
+    font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:#a8cdf7;word-break:break-all}
+  .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:28px;background:#243042;color:#fff;
+    padding:10px 16px;border-radius:99px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:9;
+    max-width:86vw;text-align:center}
+  .toast.show{opacity:1}
+  .hidden{display:none!important}
+
+  /* 选择区内部纵向排布（竖屏） */
+  .selpad{display:flex;flex-direction:column;min-width:0}
+  #pasteWrap{min-width:0}
+
+  /* 可改的值：点一下就能改 */
+  .v[data-p]{cursor:pointer;border-bottom:1px dotted rgba(139,147,167,.5);border-radius:3px;padding:0 2px}
+  .v[data-p]:hover{background:#243042;border-bottom-color:var(--accent)}
+  /* 树视图切换 */
+  .hright{display:flex;align-items:center;gap:8px;min-width:0}
+  .seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;flex:none}
+  .seg button{border:0;background:#1b212c;color:var(--dim);font-size:11px;font-family:inherit;padding:3px 9px;
+    cursor:pointer;transition:.15s;line-height:1.6}
+  .seg button+button{border-left:1px solid var(--line)}
+  .seg button.on{background:var(--accent2);color:#fff}
+  .seg button:hover{background:#232b38;color:var(--text)}
+  .seg button.on:hover{background:var(--accent)}
+
+  /* ============ 横屏平板 / 电脑：仿三栏工作台 ============ */
+  @media (min-width:900px), (min-width:600px) and (orientation:landscape){
+    html,body{height:100%;overflow:hidden}
+    body{font-size:13px;line-height:1.5}
+    .wrap{max-width:none;padding:0;height:100%;display:flex;flex-direction:column;min-height:0}
+    .hrow{display:contents}
+    .topbtns{margin-left:0;gap:6px}
+    .tbtn{min-height:28px;padding:0 10px;border-radius:7px;font-size:12px}
+    header{display:flex;align-items:baseline;gap:12px;padding:9px 14px;border-bottom:1px solid var(--line);
+      background:var(--panel);flex-wrap:wrap;flex:none}
+    h1{font-size:14px;font-weight:600;margin:0;display:flex;align-items:center;gap:6px}
+    .freebadge{font-size:10px;padding:1px 7px;margin-left:0;vertical-align:0}
+    .sub{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .modes{margin:0 0 0 auto;padding:3px;border-radius:8px;gap:0;background:var(--panel2);flex:none}
+    .mode{flex:0 0 auto;min-height:30px;padding:0 12px;font-size:12px;border-radius:6px;line-height:1.2;
+      white-space:nowrap;word-break:normal}
+    .layout{flex:1;min-height:0;margin:0;gap:0;grid-template-columns:minmax(260px,1fr) minmax(300px,1.2fr) 320px;
+      grid-template-areas:"sel tree gen";grid-template-rows:minmax(0,1fr)}
+    .card{border:0;border-right:1px solid var(--line);border-radius:0;padding:0;background:transparent;
+      display:flex;flex-direction:column;min-height:0;overflow:hidden}
+    #cardGen{border-right:0}
+    .card h2{margin:0;padding:7px 12px;background:var(--head);border-bottom:1px solid var(--line);
+      font-size:12px;font-weight:600;letter-spacing:.04em;flex:none;min-height:32px}
+    .selpad{flex:1;min-height:0;padding:10px 12px 12px;gap:8px;order:0}
+    #pasteWrap{display:flex;flex-direction:column;flex:1;min-height:0;order:1}
+    #pasteWrap textarea{flex:1;min-height:0;resize:none;border-radius:8px;font-size:12px;padding:9px 10px}
+    #pasteWrap .row{margin-top:8px;flex:none}
+    #cardSel .pickrow{order:3;margin-top:0;flex:none}
+    #cardSel .fileline{order:2;margin-top:0;border-radius:8px;min-height:0;padding:7px 10px}
+    .btn{min-height:32px;border-radius:999px;font-size:12.5px;font-weight:600;padding:0 11px}
+    .btn.primary{font-size:12.5px;background:var(--accent2);border-color:var(--accent2)}
+    .btn.primary:hover{background:var(--accent)}
+    .btn.ghost{background:#202634}
+    .btn:hover{background:var(--panel2);border-color:var(--line)}
+    .tree{flex:1;min-height:0;max-height:none;border:0;border-radius:0;background:transparent;padding:6px 4px;overflow:auto}
+    .tree.top{flex:1;overflow:auto}
+    #warns{padding:0 12px 10px;flex:none}
+    .warnbox{margin:8px 0 0;border-radius:8px;font-size:12px}
+    .genpad{padding:12px;display:flex;flex-direction:column;gap:9px;min-height:0;overflow:auto}
+    .namebox{height:34px;border-radius:7px}
+    .namebox input{font-size:13px}
+    #generate{width:100%;margin:0;min-height:36px;border-radius:7px}
+    .genstat{margin:0;min-height:0;font-size:12px}
+    .hint{margin:0;font-size:11.5px;color:var(--dim)}
+    .empty{padding:30px 12px}
+    .toast{bottom:20px;border-radius:8px}
+  }
+  /* 设置里的滑动开关：灰白色，和深色背景有对比 */
+  .sw{position:relative;display:inline-block;width:36px;height:20px;flex:0 0 auto}
+  .sw input{opacity:0;width:0;height:0}
+  .sw .track{position:absolute;inset:0;background:#c6cbd6;border:1px solid #8b93a7;border-radius:999px;transition:background .18s}
+  .sw .knob{position:absolute;top:3px;left:3px;width:14px;height:14px;background:#fff;border-radius:50%;box-shadow:0 1px 3px rgba(0,0,0,.35);transition:left .18s}
+  .sw input:checked + .track{background:#4f9cf0;border-color:#2a6bc4}
+  .sw input:checked + .track + .knob{left:18px}
+  .sheetmask{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:60;display:flex;align-items:center;justify-content:center;padding:20px}
+  .sheet{width:100%;max-width:520px;max-height:82vh;overflow:auto;background:var(--panel);border-radius:20px;padding:18px 18px 20px;box-shadow:0 18px 48px rgba(0,0,0,.45);
+    box-shadow:0 -8px 40px rgba(0,0,0,.5);max-height:86vh;overflow:auto}
+  .sheethead{display:flex;align-items:center;margin-bottom:14px}
+  .sheethead b{font-size:17px}
+  .sheethead .btn{margin-left:auto}
+  .btn.tiny{flex:0 0 auto;min-height:32px;padding:0 12px;font-size:13px;border-radius:9px}
+  .setrow{display:flex;align-items:center;gap:14px;padding:14px;background:var(--panel2);border-radius:12px}
+  .setdesc{font-size:13px;color:var(--dim);line-height:1.6}
+  .aboutbox{padding:14px;background:var(--panel2);border-radius:12px;font-size:13px;line-height:1.9;color:var(--text)}
+  .abouttitle{display:block;font-size:14.5px;margin-bottom:4px}
+  .linkplain{color:#6fa8ff;text-decoration:underline;font-size:13px;line-height:1.9;cursor:pointer}
+  .plainline{font-size:13px;opacity:.85;line-height:1.9}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="hrow">
+      <h1>NBT文本互转结构文件<span class="freebadge">免费 · 开源</span></h1>
+      <div class="topbtns">
+        <button class="tbtn" id="openSet" type="button">⚙ 设置</button>
+        <button class="tbtn" id="openAbout" type="button">ℹ 关于</button>
+      </div>
+    </div>
+    <div class="sub">基岩版 NBT 文本 ⇄ .mcstructure（Mojang NBT 文本）</div>
+    <div class="modes">
+      <button class="mode active" id="modeTxt" type="button">📄 文本 → 结构文件</button>
+      <button class="mode" id="modeStruct" type="button">📦 结构文件 → NBT 文本</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <div class="card" id="cardSel">
+      <h2><span id="selTitleText">1. 选择文本</span> <em id="counter"></em></h2>
+      <div class="selpad">
+        <div class="row pickrow" style="margin-top:0">
+          <button class="btn primary" id="pick" type="button">📄 选择 TXT 文件</button>
+          <button class="btn primary hidden" id="pickS" type="button">📦 选择 .mcstructure</button>
+          <button class="btn ghost" id="pasteBtn" type="button" style="flex:0 0 auto;padding:0 16px">粘贴</button>
+        </div>
+        <div class="fileline" id="fileline"><span>还没选文件</span></div>
+        <input type="file" id="file" accept=".txt,.json,.log,.mcfunction,.snbt" class="hidden">
+        <input type="file" id="fileBatch" multiple accept=".txt,.json,.log,.mcfunction,.snbt" class="hidden">
+        <input type="file" id="fileS" accept=".mcstructure,application/octet-stream" class="hidden">
+        <div id="pasteWrap" class="hidden">
+          <textarea id="input" spellcheck="false" placeholder="把要转换的文本粘在这里"></textarea>
+        </div>
+        <div class="row" id="demoRow">
+          <button class="btn ghost" id="demo" type="button">示例</button>
+          <button class="btn ghost" id="clear" type="button">清空</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="cardTree">
+      <h2><span>NBT 文件树</span> <span class="hright"><em id="treeInfo">—</em><span class="seg" id="treeSeg"><button type="button" id="tvList" class="on" title="按条目分块显示">精简</button><button type="button" id="tvTree" title="整棵 NBT 树连续展开">树状</button></span></span></h2>
+      <div class="tree top" id="tree"><div class="empty">选择一个 TXT 文件，这里会列出里面的 NBT</div></div>
+      <div id="warns"></div>
+    </div>
+
+    <div class="card" id="cardGen">
+      <h2 id="genTitle">2. 生成结构文件</h2>
+      <div class="genpad">
+        <div class="namebox">
+          <input type="text" id="name" value="" maxlength="32" spellcheck="false" autocomplete="off" placeholder="未命名">
+          <span class="ext" id="ext">.mcstructure</span>
+        </div>
+        <button class="btn primary" id="generate" type="button" style="width:100%;margin-top:10px">生成结构文件</button>
+        <button class="btn ghost" id="batch" type="button" style="width:100%;margin-top:8px">批量生成（多选 TXT）</button>
+        <div class="genstat" id="genstat">选好文本后这里显示条数</div>
+        <div class="hint" id="fmtHint">
+          <b style="color:var(--text)">支持的文本：</b>NBT 预设（Mojangson）、结构 NBT 文本、<code>/setblock</code> / <code>/summon</code> / <code>/give</code> 指令、物品 NBT 文本<br><b style="color:var(--text)">条数上限：</b>只生成 1 个 .mcstructure，10 万条以内可以；超过 10 万条直接提示不支持（游戏里刷不出来，转换也可能失败），2000 万条那种明确不支持<br>
+          <b style="color:var(--text)">输出：</b><code>.mcstructure</code> 结构文件（支持基岩版 1.21.130 及以下版本）
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="card hidden" id="cardBatch">
+      <h2><span>批量文本 <em id="batchInfo">—</em></span><span class="hright"><button class="btn ghost" id="batchClear" type="button" style="padding:4px 10px">清空</button></span></h2>
+      <div class="tree" id="batchList" style="max-height:38vh;overflow:auto"></div>
+      <div class="genpad">
+        <button class="btn primary" id="batchGo" type="button" style="width:100%">批量生成到文件夹…</button>
+        <div class="genstat" id="batchStat">勾选要生成的文本，然后选保存位置</div>
+      </div>
+    </div>
+<div id="setMask" class="hidden sheetmask">
+  <div class="sheet">
+    <div class="sheethead">
+      <b>设置</b>
+      <button class="btn ghost tiny" id="closeSet" type="button">关闭</button>
+    </div>
+    <label class="setrow">
+      <label class="sw">
+        <input type="checkbox" id="setAutoName">
+        <span class="track"></span><span class="knob"></span>
+      </label>
+      <span>
+        <b style="display:block;margin-bottom:4px">自动识别盒子名字</b>
+        <span class="setdesc">打开后，输出文件名直接取文本里的 display.Name / CustomName，不用管 TXT 原名；关掉就还原成 TXT 文件名。默认关闭。</span>
+      </span>
+    </label>
+  </div>
+</div>
+
+<div id="aboutMask" class="hidden sheetmask">
+  <div class="sheet">
+    <div class="sheethead">
+      <b>关于</b>
+      <button class="btn ghost tiny" id="closeAbout" type="button">关闭</button>
+    </div>
+    <div class="aboutbox">
+      <b class="abouttitle">NBT文本互转结构文件</b>
+      <div>主作者以及维护：CV彡钻石风伯</div>
+      <div>副作者：QiQi琪琪</div>
+      <div>版本 V1.0 · 免费开源（MIT License）</div>
+      <div>输出：.mcstructure 结构文件</div>
+      <div>支持基岩版 1.21.130 及以下版本</div>
+      <a class="linkplain" id="gitLink" href="https://gitee.com/cvzsfb/nbt-to-mcstructure" target="_blank" rel="noopener">点击跳转项目仓库（gitee）</a>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/*__CORE__*/
+</script>
+<script>
+/*__UI__*/
+</script>
+</body>
+</html>
