@@ -5,7 +5,7 @@
 写一段 NBT 文本 → 生成 `.mcstructure` → 放进 `structures` 文件夹，游戏里 `/structure load` 就能长出来
 
 - **主作者以及维护**：CV彡钻石风伯
-- **副作者**：QiQi琪琪
+- **副作者**：Qiqi淇淇不是QQ
 - 版本 **V1.0** · **免费开源（MIT License）**
 
 | 平台 | 文件 | 说明 |
