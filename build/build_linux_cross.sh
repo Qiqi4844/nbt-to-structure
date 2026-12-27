@@ -1,19 +1,28 @@
-#!/usr/bin/env bash
-# 在 Linux 上交叉编译到 Windows x64（需要 mingw-w64）
-# Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64
+#!/bin/bash
+# 三端编译脚本 · Windows exe（在 Linux / macOS 上用 MinGW-w64 交叉编译）
+#
+# 需要：mingw-w64（x86_64-w64-mingw32-gcc、x86_64-w64-mingw32-windres）
+#   Debian/Ubuntu: apt install mingw-w64
+#   macOS:         brew install mingw-w64
+#
+# 用法：bash build/build_linux_cross.sh
+# 产出：包根目录 NBT文本互转结构文件.exe
 set -e
-cd "$(dirname "$0")/../src"
+cd "$(dirname "$0")"
+ROOT=$(cd .. && pwd)
+SRC="$ROOT/src"
 
-echo "[1/3] 编译资源"
-x86_64-w64-mingw32-windres --codepage=65001 app.rc -O coff -o app_res.o
+: "${CROSS:=x86_64-w64-mingw32-}"
+command -v "${CROSS}gcc" >/dev/null 2>&1 || { echo "找不到 ${CROSS}gcc，先装 mingw-w64"; exit 1; }
 
-echo "[2/3] 链接图形界面版"
-x86_64-w64-mingw32-gcc -O2 -s -D_WIN32_WINNT=0x0601 -DUNICODE -D_UNICODE \
-  -o "../release/NBT文本互转结构文件.exe" gui_win.c app_res.o \
-  -mwindows -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32
+cd "$SRC"
+echo "[1/2] 编译资源 app.rc -> app_res.o"
+"${CROSS}windres" app.rc -O coff -o app_res.o
 
-echo "[3/3] 编译命令行版（可选）"
-x86_64-w64-mingw32-gcc -O2 -s -o "../release/box_cli.exe" cli.c -lm
+echo "[2/2] 编译 exe"
+"${CROSS}gcc-posix" -O2 -s -D_WIN32_WINNT=0x0601 -DUNICODE \
+  -o "$ROOT/NBT文本互转结构文件.exe" gui_win.c app_res.o \
+  -mwindows -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32 -luxtheme
 
-rm -f app_res.o
-echo "完成：release/"
+ls -l "$ROOT/NBT文本互转结构文件.exe"
+echo "完成：NBT文本互转结构文件.exe"

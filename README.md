@@ -10,9 +10,9 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows 7 SP1+ | `release/NBT文本互转结构文件.exe` | 单文件绿色版，约 253 KB，解压即用，不装运行库 |
-| Android 7.0+ | `release/NBT文本互转结构文件.apk` | 约 68 KB，装完就能开，装的就是网页版那一套页面 |
-| 任意浏览器 | `release/NBT文本互转结构文件.html` | 单文件网页版，约 187 KB，断网也能用，双击就开 |
+| Windows 7 SP1+ | `NBT文本互转结构文件.exe` | 单文件绿色版，约 253 KB，解压即用，不装运行库 |
+| Android 7.0+ | `NBT文本互转结构文件.apk` | 约 68 KB，装完就能开，装的就是网页版那一套页面 |
+| 任意浏览器 | `NBT文本互转结构文件.html` | 单文件网页版，约 187 KB，断网也能用，双击就开 |
 
 三端是同一套转换引擎，同一个页面（APK 里的页面和网页版字节完全相同），只是外壳不一样
 
@@ -135,9 +135,6 @@ A：靠结构方块的「加载」按钮选文件，不需要你手动往文件�
 **Q：最多能放多少方块**
 A：10 万条以内程序都接受，4 万条实测能正常进游戏，超过上限游戏会自己丢掉这个方块实体，那属于游戏侧的容量限制
 
-**Q：为什么放出来的建筑好像少了一层**
-A：这个工具会把结构整体上提一层，让内容直接长在结构方块那一层，你按结构方块的正常用法放出来就是完整的
-
 **Q：要不要钱，能不能商用**
 A：免费，MIT 协议，随便用、随便改、随便分发，保留版权声明就行
 
@@ -214,10 +211,13 @@ gcc -O2 -s -D_WIN32_WINNT=0x0601 -DUNICODE -D_UNICODE gui_win.c app_res.o ^
     -o NBT文本互转结构文件.exe -mwindows -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32
 
 # 网页单文件版
-python3 build/build_web.py
+python3 build_web.py
+
+# 安卓 APK（在 src/ 下，需要 JDK 17+、build-tools、android.jar）
+JH=/path/to/jdk BT=/path/to/build-tools AJ=/path/to/android.jar bash build_apk.sh
 ```
 
-`cli.c` 有自己的 `main`，不要和 `gui_win.c` 一起链，安卓 APK 的打包流程见 `build/` 脚本与 CHANGELOG
+`cli.c` 有自己的 `main`，不要和 `gui_win.c` 一起链，安卓 APK 的打包流程见 `build_apk.sh` 与 CHANGELOG
 
 ## 目录
 

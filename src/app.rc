@@ -18,25 +18,42 @@ BEGIN
     PUSHBUTTON      "取消", IDCANCEL, 180, 40, 48, 14
 END
 
-IDD_ABOUT DIALOGEX 0, 0, 240, 132
+IDD_ABOUT DIALOGEX 0, 0, 240, 150
 STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "关于"
 FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
 BEGIN
     LTEXT           "NBT文本互转结构文件", 100, 14, 12, 200, 12
-    LTEXT           "主作者以及维护：CV彡钻石风伯", -1, 14, 30, 210, 12
-    LTEXT           "副作者：QiQi琪琪", -1, 14, 44, 200, 12
-    LTEXT           "版本 V1.0 · 免费开源（MIT License）", -1, 14, 60, 210, 12
-    LTEXT           "输出：.mcstructure 结构文件", -1, 14, 76, 210, 12
-    LTEXT           "支持基岩版 1.21.130 及以下版本", -1, 14, 90, 210, 12
-    LTEXT           "点击跳转项目仓库（gitee）", 2101, 14, 108, 200, 14, SS_NOTIFY | SS_LEFT
+    LTEXT           "主作者以及维护：CV彡钻石风伯（快手）", -1, 14, 30, 210, 12
+    LTEXT           "副作者：Qiqi淇淇不是QQ（快手）", -1, 14, 44, 210, 12
+    LTEXT           "版本 V2.0 · 免费开源（MIT License）", -1, 14, 60, 210, 12
+    LTEXT           "输出：.mcstructure 结构文件 / .mcpack 模组", -1, 14, 76, 210, 12
+    LTEXT           ".mcstructure 只支持 1.21.130 及以下版本", -1, 14, 90, 210, 12
+    LTEXT           ".mcpack 模组 1.16 及以上（含最新版）都能导入", -1, 14, 104, 210, 12
+    LTEXT           "Gitee仓库", 2101, 14, 122, 62, 14, SS_NOTIFY | SS_LEFT
+    LTEXT           "GitHub仓库", 2102, 82, 122, 70, 14, SS_NOTIFY | SS_LEFT
 END
 
-IDD_SETTINGS DIALOGEX 0, 0, 250, 58
+IDD_SETTINGS DIALOGEX 0, 0, 250, 116
 STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
 CAPTION "设置"
 FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
 BEGIN
     LTEXT           "自动识别盒子名字", -1, 10, 12, 200, 12
     LTEXT           "打开后，输出文件名直接取文本里的 display.Name / CustomName，不用管 TXT 原名；关掉就还原成 TXT 文件名。默认关闭。", -1, 56, 26, 186, 30
+    LTEXT           "全部展开（大文本慎用）", -1, 10, 58, 200, 12
+    LTEXT           "打开后树里的条目一律铺开；一次只铺当前这一段，往下滑自动接着铺，内存不会一次性吃满。默认关闭。", -1, 56, 70, 186, 28
+END
+
+IDD_ADD DIALOGEX 0, 0, 236, 84
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "加一项"
+FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
+BEGIN
+    LTEXT           "名字（列表里不用填）", -1, 8, 6, 200, 10
+    EDITTEXT        1001, 8, 18, 220, 14, ES_AUTOHSCROLL
+    LTEXT           "值（SNBT：1b / 64 / ""文字"" / [1,2] / {a:1b}）", -1, 8, 36, 220, 10
+    EDITTEXT        1002, 8, 48, 220, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON   "确定", IDOK, 126, 66, 50, 14
+    PUSHBUTTON      "取消", IDCANCEL, 180, 66, 48, 14
 END

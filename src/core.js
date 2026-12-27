@@ -38,7 +38,7 @@ function isNumericStr(t) {
 
 
 const Parser = class {
-  constructor(s) { this.s = s; this.i = 0; this.n = s.length; }
+  constructor(s) { this.s = s; this.i = 0; this.n = s.length; this.eofStr = 0; this.soft = 0; }
   ws() {
     const s = this.s, n = this.n;
     let i = this.i;
@@ -95,7 +95,11 @@ const Parser = class {
       } else if (ch === q) { this.i++; return out.join(''); }
       else { out.push(ch); this.i++; }
     }
-    throw new SnbtError('字符串没有闭合');
+    /* 到文本末尾都没等到收尾引号：网易文本被截断时很常见。
+       别整块丢弃，把已读到的当字符串交出去，交给上层按「最后一个冒号」救回。 */
+    this.eofStr = 1;
+    this.soft = 1;
+    return out.join('');
   }
   parseKey() {
     const c = this.peek();
@@ -116,15 +120,27 @@ const Parser = class {
     for (;;) {
       const c = this.peek();
       if (c === '}') { this.i++; return { t: 'compound', v: d }; }
-      if (c === '') throw new SnbtError('复合标签没有闭合（缺 }）');
+      if (c === '') { this.soft = 1; return { t: 'compound', v: d }; }   /* 文本断在这：已读到的先收下 */
       const k = this.parseKey();
-      if (this.peek() !== ':') throw new SnbtError('缺少冒号');
+      if (this.eofStr) {
+        /* 尾巴被截成一个没闭合的字符串（典型："minecraft:keep_on_death:1b}}]} 少了后引号）。
+           按最后一个冒号拆成 键:值，能救多少算多少。 */
+        const colon = k.lastIndexOf(':');
+        this.eofStr = 0;
+        this.soft = 1;
+        this.i = this.n;
+        if (colon > 0 && colon < k.length - 1) {
+          try { d[k.slice(0, colon)] = this.scalar(k.slice(colon + 1)); } catch (e) { /* 救不回来就放弃这一段 */ }
+        }
+        return { t: 'compound', v: d };
+      }
+      if (this.peek() !== ':') { this.soft = 1; return { t: 'compound', v: d }; }
       this.i++;
       d[k] = this.parseValue();
       const c2 = this.peek();
       if (c2 === ',') { this.i++; continue; }
       if (c2 === '}') { this.i++; return { t: 'compound', v: d }; }
-      throw new SnbtError('复合标签格式错误（缺 , 或 }）');
+      this.soft = 1; return { t: 'compound', v: d };
     }
   }
   parseList() {
@@ -137,7 +153,7 @@ const Parser = class {
       for (;;) {
         const c = this.peek();
         if (c === ']') { this.i++; break; }
-        if (c === '') throw new SnbtError('数组没有闭合');
+        if (c === '') { this.soft = 1; break; }
         const v = this.parseValue();
         if (!['byte', 'short', 'int', 'long'].includes(v.t)) throw new SnbtError('数组中出现了非整数');
         vals.push(v.v);
@@ -149,12 +165,12 @@ const Parser = class {
     for (;;) {
       const c = this.peek();
       if (c === ']') { this.i++; return { t: 'list', v: vals }; }
-      if (c === '') throw new SnbtError('列表没有闭合（缺 ]）');
+      if (c === '') { this.soft = 1; return { t: 'list', v: vals }; }
       vals.push(this.parseValue());
       const c2 = this.peek();
       if (c2 === ',') { this.i++; continue; }
       if (c2 === ']') { this.i++; return { t: 'list', v: vals }; }
-      throw new SnbtError('列表格式错误（缺 , 或 ]）');
+      this.soft = 1; return { t: 'list', v: vals };
     }
   }
   scalar(tok) {
@@ -162,8 +178,8 @@ const Parser = class {
     const len = tok.length;
     if (len <= 5) {
       const low = tok.toLowerCase();
-      if (low === 'true') return { t: 'byte', v: 1 };
-      if (low === 'false') return { t: 'byte', v: 0 };
+      if (low === 'true') return { t: 'int', v: 1 };      /* 与 C 端一致：int 而不是 byte */
+      if (low === 'false') return { t: 'int', v: 0 };
     }
     let core = tok, suf = '';
     const lastc = tok.charCodeAt(len - 1);
@@ -189,10 +205,178 @@ const Parser = class {
 
 function parseSNBT(text) {
   const p = new Parser(text);
-  const v = p.parseValue();
+  let v = null, err = null;
+  try { v = p.parseValue(); } catch (e) { err = e; }
   p.ws();
-  if (p.i !== p.n) throw new SnbtError('内容后还有多余文本');
+  if (err && !(p.soft && v)) throw err;
+  if (!p.soft && p.i !== p.n) throw new SnbtError('内容后还有多余文本');
+  if (!v) throw new SnbtError('文本里没有可解析的内容');
   return v;
+}
+
+
+/* ================= 网易物品 JSON（newItemName / __type__ / __value__） =================
+   网易那套文本其实是 JSON，数字带类型包装：{"__type__":8,"__value__":"minecraft:chest"}。
+   这里和 C 端同样的算法：JSON 解码 + 逐层解包，再拼成标准物品 {Name,Count,Damage,tag}。 */
+function jWs(s, st) {
+  while (st.i < st.n) {
+    const c = s.charCodeAt(st.i);
+    if (c === 32 || c === 9 || c === 13 || c === 10) st.i++; else break;
+  }
+}
+function jString(s, st) {
+  st.i++; /* 开引号 */
+  const out = [];
+  while (st.i < st.n) {
+    const ch = s[st.i];
+    if (ch === '\\') {
+      st.i++;
+      if (st.i >= st.n) break;
+      const e = s[st.i++];
+      if ((e === 'u' || e === 'U') && /^[0-9a-fA-F]{4}$/.test(s.substr(st.i, 4))) {
+        let cp = parseInt(s.substr(st.i, 4), 16);
+        st.i += 4;
+        if (cp >= 0xd800 && cp <= 0xdbff && s[st.i] === '\\' &&
+            /[uU]/.test(s[st.i + 1] || '') && /^[0-9a-fA-F]{4}$/.test(s.substr(st.i + 2, 4))) {
+          const lo = parseInt(s.substr(st.i + 2, 4), 16);
+          if (lo >= 0xdc00 && lo <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); st.i += 6; }
+        }
+        out.push(String.fromCodePoint(cp));
+        continue;
+      }
+      out.push({ n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' }[e] ?? e);
+      continue;
+    }
+    if (ch === '"') { st.i++; return out.join(''); }
+    out.push(ch); st.i++;
+  }
+  return out.join('');
+}
+function jUnwrap(t) {
+  if (!t || t.t !== 'compound') return t;
+  const ty = t.v.__type__, va = t.v.__value__;
+  if (!ty || !va) return t;
+  const code = Math.trunc(Number(ty.v) || 0);
+  const numOf = (x) => {
+    if (!x) return 0;
+    if (x.t === 'string') return parseFloat(String(x.v)) || 0;
+    if (x.t === 'float' || x.t === 'double') return Number(x.v) || 0;
+    return Number(x.v) || 0;
+  };
+  const dv = numOf(va);
+  const iv = Math.trunc(dv);
+  switch (code) {
+    case 1: return { t: 'byte', v: iv };
+    case 2: return { t: 'short', v: iv };
+    case 3: return { t: 'int', v: iv };
+    case 4: return { t: 'long', v: iv };
+    case 5: return { t: 'float', v: dv };
+    case 6: return { t: 'double', v: dv };
+    case 8: return { t: 'string', v: va.t === 'string' ? va.v : '' };
+    case 9: return va.t === 'list' ? va : { t: 'list', v: [] };
+    case 10: return va.t === 'compound' ? va : { t: 'compound', v: {} };
+    default:
+      if (va.t === 'string') return { t: 'string', v: va.v };
+      if (va.t === 'compound' || va.t === 'list') return va;
+      return { t: 'int', v: iv };
+  }
+}
+function jValue(s, st) {
+  jWs(s, st);
+  if (st.i >= st.n) return { t: 'string', v: '' };
+  const c = s[st.i];
+  if (c === '{') {
+    st.i++;
+    const d = {};
+    for (;;) {
+      jWs(s, st);
+      if (st.i >= st.n) break;
+      if (s[st.i] === '}') { st.i++; break; }
+      if (s[st.i] !== '"') { st.i++; continue; }
+      const k = jString(s, st);
+      jWs(s, st);
+      if (st.i < st.n && s[st.i] === ':') st.i++;
+      d[k] = jValue(s, st);
+      jWs(s, st);
+      if (st.i < st.n && s[st.i] === ',') { st.i++; continue; }
+      if (st.i < st.n && s[st.i] === '}') { st.i++; break; }
+      if (st.i >= st.n) break;
+    }
+    return jUnwrap({ t: 'compound', v: d });
+  }
+  if (c === '[') {
+    st.i++;
+    const arr = [];
+    for (;;) {
+      jWs(s, st);
+      if (st.i >= st.n) break;
+      if (s[st.i] === ']') { st.i++; break; }
+      arr.push(jValue(s, st));
+      jWs(s, st);
+      if (st.i < st.n && s[st.i] === ',') { st.i++; continue; }
+      if (st.i < st.n && s[st.i] === ']') { st.i++; break; }
+      if (st.i >= st.n) break;
+    }
+    return { t: 'list', v: arr };
+  }
+  if (c === '"') return { t: 'string', v: jString(s, st) };
+  if (s.startsWith('true', st.i)) { st.i += 4; return { t: 'byte', v: 1 }; }
+  if (s.startsWith('false', st.i)) { st.i += 5; return { t: 'byte', v: 0 }; }
+  if (s.startsWith('null', st.i)) { st.i += 4; return { t: 'string', v: '' }; }
+  const start = st.i;
+  let dots = 0;
+  while (st.i < st.n) {
+    const ch = s[st.i];
+    if ((ch >= '0' && ch <= '9') || ch === '-' || ch === '+' || ch === 'e' || ch === 'E') { st.i++; continue; }
+    if (ch === '.') { dots = 1; st.i++; continue; }
+    break;
+  }
+  if (st.i === start) { st.i++; return { t: 'string', v: '' }; }
+  const tok = s.slice(start, st.i);
+  if (dots) return { t: 'double', v: parseFloat(tok) || 0 };
+  return { t: 'int', v: Math.trunc(parseFloat(tok) || 0) };
+}
+/* 一个网易物品 JSON 对象 -> 标准物品复合 */
+function wyJsonToItem(root) {
+  if (!root || root.t !== 'compound') return null;
+  const nm = root.v.newItemName;
+  if (!nm || nm.t !== 'string' || !nm.v) return null;
+  const it = { Name: { t: 'string', v: nm.v } };
+  const cnt = root.v.count;
+  let c = cnt ? Math.trunc(Number(cnt.v) || 0) : 1;
+  if (c < 1) c = 1;
+  it.Count = { t: 'byte', v: c };
+  const aux = root.v.newAuxValue;
+  if (aux) it.Damage = { t: 'short', v: Math.trunc(Number(aux.v) || 0) };
+  const ud = root.v.userData;
+  if (ud && ud.t === 'compound' && Object.keys(ud.v).length) it.tag = ud;
+  return { t: 'compound', v: it };
+}
+function parseWyJsonMulti(text, opts, warnings, entries) {
+  let got = 0, pos = 0;
+  const n = text.length;
+  while (pos < n) {
+    const hit = text.indexOf('"newItemName"', pos);
+    if (hit < 0) break;
+    let b = hit;
+    while (b > 0 && text[b] !== '{') b--;
+    if (text[b] !== '{') break;
+    const st = { s: text, i: b, n };
+    const root = jValue(text, st);
+    const used = st.i - b;
+    const item = wyJsonToItem(root);
+    if (item) { const e = snbtToEntry(item, opts, warnings); if (e) { entries.push(e); got++; } }
+    pos = b + (used > 0 ? used : 1);
+  }
+  return got;
+}
+function parseWyJsonOne(text) {
+  const nm = text.indexOf('"newItemName"');
+  if (nm < 0) return null;
+  let b = nm;
+  while (b > 0 && text[b] !== '{') b--;
+  const st = { s: text, i: b, n: text.length };
+  return wyJsonToItem(jValue(text, st));
 }
 
 /* ================= 结构构建 ================= */
@@ -200,6 +384,7 @@ function parseSNBT(text) {
 // 18153475 = 1.21.0.3：能被 1.20.40 ~ 1.21.x 的游戏正常升级加载
 // 注意：绝不能写得比玩家游戏版本更新（会被当成未知方块→空气），也不能太旧
 const BLOCK_VERSION = 18153475;
+const WHITE_SHULKER_VERSION = 18168865;   /* 白色潜影盒实测正立的版本号 */
 const AIR = { name: 'minecraft:air', states: {}, version: BLOCK_VERSION };
 
 /* 方块完整状态表（由游戏数据导出）：name -> {s:{状态:类型:值}, b:方块实体id}
@@ -235,10 +420,22 @@ function coerceState(given, def) {
 }
 // 把输入里给的状态补全成这个方块的完整状态集（多余/无效的键丢弃）
 function fullStates(name, given) {
-  // 潜影盒：显式写 facing_direction=1（开口朝上），否则游戏按默认摆成开口朝下
+  /* 潜影盒：基岩版潜影盒只有一个状态（1.21.120/1.21.130 官方方块表：
+     undyed_shulker_box 与 white_shulker_box 的 minStateId == maxStateId，
+     即没有任何朝向属性，模型固定）。palette 里只要多写一个不存在的 state，
+     游戏按 registry 查不到这个组合，就退化成「未知方块」的占位模型——
+     那东西看起来就是个倒扣的箱子。所以这里必须是空 states。 */
   if (String(name).indexOf('shulker_box') >= 0) {
-    // 不管文本里写几，一律开口朝上
-    return { facing_direction: { t: 'int', v: 1 } };
+    /* 潜影盒的朝向在方块实体的 facing 里。我们自己新建的潜影盒必须留空 states
+       （多写一个不存在的 state 会退化成占位模型，就是那个“倒扣的箱子”）。
+       但从结构文件读回来的，原样带着什么 states 就保留什么——那是游戏自己写出来的，
+       丢掉才是损耗（老存档里确实会带 facing_direction）。 */
+    if (given && typeof given === 'object' && Object.keys(given).length) {
+      const keep = {};
+      for (const k in given) keep[k] = given[k];
+      return keep;
+    }
+    return {};
   }
   const e = beTableEntry(normId(name));
   if (!e || !e.s) return convStates(given);
@@ -291,12 +488,19 @@ const BLOCK_ENTITY_IDS = new Set(('chest trapped_chest barrel furnace blast_furn
 
 const BLOCK_ENTITY_SUFFIX = ['shulker_box', 'sign', 'bed', 'banner', 'skull', 'head', 'wall_sign', 'hanging_sign', 'candle'];
 
+/* 网易版的方块表里没有 undyed_shulker_box / white_shulker_box 这套新 ID，
+   写进去游戏按未知方块处理，摆出来就是个白色占位立方体（看着像倒扣的箱子）。
+   网易版认的是老 ID minecraft:shulker_box（官方表里它一直是 white_shulker_box 的
+   alias，1.16 到 1.21.130 都能解析）。国际版仍写 undyed_shulker_box。 */
+let NET_ID_MODE = false;
+function setNeteaseMode(v) { NET_ID_MODE = !!v; }
 function normId(s) {
   s = (s || '').trim();
   if (!s) return s;
-  const full = s.includes(':') ? s : 'minecraft:' + s;
-  // 基岩版没有不带颜色的 shulker_box，只有 undyed_shulker_box
-  return full === 'minecraft:shulker_box' ? 'minecraft:undyed_shulker_box' : full;
+  let full = s.includes(':') ? s : 'minecraft:' + s;
+  if (full === 'minecraft:shulker_box') full = 'minecraft:undyed_shulker_box';
+  if (NET_ID_MODE && full === 'minecraft:undyed_shulker_box') full = 'minecraft:white_shulker_box';
+  return full;
 }
 function shortId(s) { return (s || '').split(':').pop(); }
 
@@ -315,7 +519,10 @@ function isNeverPlace(full) {
 }
 function isPlaceableBlock(full) {
   if (isNeverPlace(full)) return false;
-  return isContainerBlockName(full) || !!BLOCK_STATES[normId(full)];
+  const n = normId(full);
+  if (typeof BLOCK_IDS !== 'undefined' && BLOCK_IDS && BLOCK_IDS.has && BLOCK_IDS.has(n)) return true;
+  const tbl = (typeof BLOCK_STATES !== 'undefined' && BLOCK_STATES) ? BLOCK_STATES : null;
+  return isContainerBlockName(full) || !!(tbl && tbl[n]);
 }
 
 function isBlockEntityId(id) {
@@ -340,8 +547,16 @@ function convStates(states) {
 class Structure {
   constructor() { this.blocks = new Map(); this.entities = []; this.fixedSize = null; this.padUp = false; }
   key(x, y, z) { return x + ',' + y + ',' + z; }
-  setBlock(x, y, z, name, states, nbt) {
-    this.blocks.set(this.key(x, y, z), { pos: [x, y, z], name: normId(name), states: states || {}, nbt: nbt || null });
+  setBlock(x, y, z, name, states, nbt, raw, version) {
+    /* raw=true：从结构文件读回来的方块，名字和 version 原样保留，不按当前模式改名。
+       否则网易版存档往返一趟会被换成一个国际版方块名，等于换了个方块。 */
+    this.blocks.set(this.key(x, y, z), {
+      pos: [x, y, z],
+      name: raw ? name : normId(name),
+      states: states || {},
+      nbt: nbt || null,
+      version: (version === undefined ? null : version),
+    });
   }
   addEntity(id, pos, nbt) { this.entities.push({ identifier: normId(id), pos, nbt: nbt || {} }); }
   get empty() { return this.blocks.size === 0 && this.entities.length === 0; }
@@ -374,15 +589,13 @@ class Structure {
     } else {
       lo = b0.lo.slice();
       sx = b0.hi[0] - lo[0] + 1; sy = b0.hi[1] - lo[1] + 1; sz = b0.hi[2] - lo[2] + 1;
-      // 游戏里用结构方块加载时内容会低一格：底下垫一层空气，让它长在结构方块那一层
-      if (this.padUp && sy < 256) { lo[1] -= 1; sy += 1; }
     }
-    const palette = [AIR];
+    const palette = [Object.assign({}, AIR, (this.airVersion != null ? { version: this.airVersion } : null))];
     const pmap = new Map([['minecraft:air|', 0]]);
     const total = sx * sy * sz;
     if (total > 4194304) throw new Error('结构过大（' + sx + '×' + sy + '×' + sz + '），请减少条目或间距');
     const layer0 = new Array(total).fill(-1);
-    const posData = {};
+    const posData = {}, posOrder = [];
 
     for (const b of this.blocks.values()) {
       const [x, y, z] = b.pos;
@@ -391,13 +604,14 @@ class Structure {
       let idx = pmap.get(sig);
       if (idx === undefined) {
         idx = palette.length;
-        palette.push({ name: b.name, states, version: BLOCK_VERSION });
+        palette.push({ name: b.name, states, version: (b.version != null ? b.version : ((NET_ID_MODE && b.name === 'minecraft:white_shulker_box') ? WHITE_SHULKER_VERSION : BLOCK_VERSION)) });
         pmap.set(sig, idx);
       }
       const i = (x - lo[0]) * (sy * sz) + (y - lo[1]) * sz + (z - lo[2]);
       layer0[i] = idx;
-      if (b.nbt) {
-        const nbt = Object.assign({}, b.nbt);
+      const isShulkerBox = /_shulker_box$/.test(shortId(b.name));
+      if (b.nbt || isShulkerBox) {
+        const nbt = Object.assign({}, b.nbt || {});
         // 从结构文件还原时已经有正确 id 的，不要覆盖
         const curId = nbt.id && nbt.id.t === 'string' ? nbt.id.v : '';
         if (!curId) nbt.id = { t: 'string', v: blockEntityId(b.name) };
@@ -407,7 +621,11 @@ class Structure {
         nbt.z = { t: 'int', v: z - lo[2] };
         if (!nbt.isMovable) nbt.isMovable = { t: 'byte', v: 1 };
         if (!nbt.Findable) nbt.Findable = { t: 'byte', v: 0 };
+        /* 潜影盒朝向存在方块实体的 facing 里（Byte）：0=下 1=上 2=北 3=南 4=西 5=东。
+           不写就是 0（朝下，游戏里看着是倒扣的），必须默认写 1 才是正立。 */
+        if (isShulkerBox && nbt.facing === undefined) nbt.facing = { t: 'byte', v: 1 };
         posData[String(i)] = { t: 'compound', v: { block_entity_data: { t: 'compound', v: nbt } } };
+        posOrder.push(String(i));
       }
     }
     if (fillAir) for (let i = 0; i < total; i++) if (layer0[i] === -1) layer0[i] = 0;
@@ -451,7 +669,7 @@ class Structure {
                         }
                       }))
                     },
-                    block_position_data: { t: 'compound', v: posData },
+                    block_position_data: { t: 'compound', v: posData, ord: posOrder },
                   }
                 }
               }
@@ -536,8 +754,13 @@ function writePayload(buf, v, rec) {
       break;
     }
     case 'compound': {
-      for (const k in v.v) {
+      /* JS 对象的纯数字键会被引擎强制按数值升序枚举，而 Minecraft 的
+         block_position_data 键就是 "0"/"15"/"36" 这种数字，顺序必须跟方块摆放顺序一致。
+         所以带 ord 的复合按 ord 写，保序，字节才和 C 端一样。 */
+      const okeys = (Array.isArray(v.ord) && v.ord.length) ? v.ord : Object.keys(v.v);
+      for (const k of okeys) {
         const c = v.v[k];
+        if (!c) continue;
         buf.u8(tagId(c)); buf.str(k);
         if (rec && (k === 'Occupants' || k === 'Items') && c.t === 'list') {
           const p0 = buf.n;
@@ -688,9 +911,18 @@ function splitTopLevel(text) {
       items.push({ type: 'snbt', text: text.slice(start, i) });
       continue;
     }
-    // 一行
+    // 一行：括号没闭合就接着往下吃，跨行的 NBT（编辑器导出的就是）整段算一条
     const start = i;
-    while (i < n && text[i] !== '\n') i++;
+    let depth2 = 0, q2 = null;
+    while (i < n) {
+      const ch = text[i];
+      if (q2) { if (ch === '\\') { i += 2; continue; } if (ch === q2) q2 = null; i++; continue; }
+      if (ch === '"' || ch === "'") { q2 = ch; i++; continue; }
+      if (ch === '{' || ch === '[') { depth2++; i++; continue; }
+      if (ch === '}' || ch === ']') { if (depth2) depth2--; i++; continue; }
+      if (ch === '\n' && depth2 === 0) break;
+      i++;
+    }
     const line = text.slice(start, i).trim();
     if (line) items.push({ type: 'line', text: line });
   }
@@ -740,6 +972,17 @@ function collectNbtText(tokens, from) {
 function parseLines(text, opts) {
   const entries = [];
   const warnings = [];
+  /* 命中 "newItemName" 就先按网易 JSON 走：一个或多个对象、或包在数组里都能吃下。
+     这一步必须在 SNBT 分块之前，否则 __type__/__value__ 会被当成普通字段（产物就多出一大截）。 */
+  if (text.indexOf('"newItemName"') >= 0) {
+    const got = parseWyJsonMulti(text, opts, warnings, entries);
+    if (got > 0) return { entries, warnings };
+    const one = parseWyJsonOne(text);
+    if (one) {
+      const e = snbtToEntry(one, opts, warnings);
+      if (e) { entries.push(e); return { entries, warnings }; }
+    }
+  }
   const blocks = splitTopLevel(text);
 
   for (const it of blocks) {
@@ -759,6 +1002,7 @@ function parseLines(text, opts) {
     }
 
     let line = it.text.trim();
+    if (line.startsWith('#')) continue;          /* # 注释行（示例里就有） */
     if (line.startsWith('/')) line = line.slice(1).trim();
     if (!line) continue;
 
@@ -771,24 +1015,12 @@ function parseLines(text, opts) {
     const tokens = tokenizeLine(line);
     const cmd = (tokens[0] || '').toLowerCase();
 
-    if (cmd === 'setblock' || cmd === 'setblockdestroy' || cmd === 'setblock_keep') {
-      const e = parseSetblock(tokens, opts, warnings);
-      if (e) entries.push(e);
-      continue;
-    }
-    if (cmd === 'summon') {
-      const e = parseSummon(tokens, opts, warnings);
-      if (e) entries.push(e);
-      continue;
-    }
-    if (cmd === 'give') {
-      const e = parseGive(tokens, opts, warnings);
-      if (e) entries.push(e);
-      continue;
-    }
-    if (cmd === 'fill') {
-      const es = parseFill(tokens, opts, warnings);
-      es.forEach((x) => entries.push(x));
+    /* 斜杠指令一律拒绝：本软件只把「已经是结构数据」的东西（NBT 预设、结构 NBT 文本、
+       箱子物品文本）转成结构文件。指令在游戏里一条就执行了，过一遍这里没有意义，
+       硬转出来还是错的（以前 /give 会变成一个箱子，纯粹误导）。 */
+    if (it.text.trim().startsWith('/')) {
+      const c = (line.split(/\s+/)[0] || '').toLowerCase();
+      warnings.push('这不是 NBT 文本：/' + c + ' 是游戏指令，在游戏里直接敲就行，不需要转成结构文件');
       continue;
     }
     // 直接以 SNBT 开头但没有 {} 的情况：尝试当作 NBT 文本
@@ -826,6 +1058,7 @@ function mergeItemEntries(entries) {
         out.push(box);
       }
       const c = Object.assign({}, it.v);
+      delete c.Slot;                       /* 与 C 端一致：先删再写，Slot 永远排在最后一个字段 */
       c.Slot = { t: 'byte', v: box.nbt.Items.v.length };
       box.nbt.Items.v.push({ t: 'compound', v: c });
     }
@@ -839,23 +1072,53 @@ function short(s, n) { s = s.replace(/\s+/g, ' '); return s.length > n ? s.slice
 function strOf(tagV) { return tagV && tagV.t === 'string' ? tagV.v : undefined; }
 
 /* 纯 NBT 复合体 -> 条目（自动判断 方块实体 / 实体 / 物品） */
-function snbtToEntry(val, opts, warnings) {
-  if (val.t !== 'compound') {
-    warnings.push('跳过非复合标签：' + val.t);
-    return null;
+/* 物品补全：Slot/Count/Damage 必须有；自带的 Block 组件和物品对不上就丢掉
+   （作弊文本里常见 Block.name=moving_block，会让物品变成未知物品）
+   与 C 端 normalize_item 完全同构 */
+function normalizeItemAt(it, slot) {
+  if (!it || it.t !== 'compound') return;
+  const d = it.v;
+  const blk = d.Block && d.Block.t === 'compound' ? d.Block.v : null;
+  if (blk && d.Name && d.Name.t === 'string') {
+    const bn = blk.name;
+    if (bn && bn.t === 'string' && bn.v !== d.Name.v) delete d.Block;
   }
-  const d = val.v;
-  const idTag = d.id || d.Identifier || d.identifier;
-  const id = strOf(idTag);
-  const isItem = (d.Count !== undefined && d.Name !== undefined) || (d.item !== undefined);
-  const mode = opts.mode || 'auto';
+  if (!('Slot' in d)) d.Slot = { t: 'byte', v: slot };
+  if (!('Count' in d)) d.Count = { t: 'byte', v: 1 };
+  if (!('Damage' in d)) d.Damage = { t: 'short', v: 0 };
+}
 
-  if (mode === 'block') {
-    let name = opts.defaultBlock || 'minecraft:chest';
-    if (id && !isItem) name = id;
-    return { kind: 'block', id: normId(name), states: {}, nbt: d, pos: null };
+/* 复合标签 -> 条目。这一版逐行照着 C 端 snbt_to_entry 移植：
+   ① 容器方块物品一律直接摆成那个方块（空的也摆）
+   ② 装了东西、且本身是可摆的方块物品（moving_block→箱子 那类）也摆成方块
+   ③ 剩下的当物品，交给 mergeItemEntries 按 27 件一箱装箱
+   顺序/字段插入顺序都必须和 C 一致，产物才能字节级相同。 */
+function snbtToEntry(val, opts, warnings) {
+  if (!val || val.t !== 'compound') { warnings.push('跳过非复合标签'); return null; }
+  const d = val.v;
+  const idT = d.id || d.identifier || d.Identifier;
+  const id = (idT && idT.t === 'string') ? idT.v : '';
+  const nameT = d.Name, countT = d.Count;
+  const isItem = !!(nameT && nameT.t === 'string' && countT);
+
+  /* 物品是否「装了东西」；空壳物品一律装进箱子 */
+  let itemFilled = 0;
+  if (isItem) {
+    const i1 = d.Items;
+    const tg0 = d.tag;
+    const i2 = (tg0 && tg0.t === 'compound') ? tg0.v.Items : null;
+    const c1 = (i1 && i1.t === 'list') ? i1.v.length : 0;
+    const c2 = (i2 && i2.t === 'list') ? i2.v.length : 0;
+    if (c1 > 0 || c2 > 0) itemFilled = 1;
   }
-  if (mode === 'entity') {
+
+  const mode = opts.mode || 'auto';
+  if (mode === 'block' || mode === 'entity') {   /* 网页版/App 的强制模式（exe 默认 auto） */
+    if (mode === 'block') {
+      let name = opts.defaultBlock || 'minecraft:chest';
+      if (id && !isItem) name = id;
+      return { kind: 'block', id: normId(name), states: {}, nbt: d, pos: null };
+    }
     let name = opts.defaultEntity || 'minecraft:armor_stand';
     if (id && !isItem) name = id;
     const nbt = Object.assign({}, d);
@@ -863,109 +1126,99 @@ function snbtToEntry(val, opts, warnings) {
     return { kind: 'entity', id: normId(name), nbt, pos: null };
   }
 
-  // auto
-  if (!id && d.Items && d.Items.t === 'list') {
-    return { kind: 'block', id: normId('minecraft:chest'), states: {}, nbt: { Items: normalizeItems(d.Items), CustomName: d.CustomName } , pos: null };
-  }
-  if (!id && d.Item) {
-    return { kind: 'entity', id: 'minecraft:item', nbt: d, pos: null };
-  }
-  // 物品（有 Name + Count）：先判断「是不是装了东西的容器」，再决定摆方块还是装箱
-  if (isItem) {
-    const iname = strOf(d.Name) || '';
-    const tag = d.tag && d.tag.t === 'compound' ? d.tag.v : {};
-    const topItems = d.Items && d.Items.t === 'list' ? d.Items : null;
-    const tagItems = tag.Items && tag.Items.t === 'list' ? tag.Items : null;
-    const contents = (tagItems && tagItems.v.length) ? tagItems : (topItems && topItems.v.length ? topItems : null);
-
-    /* ① 外面已经是容器方块（潜影盒 / 箱子 / 桶 / 漏斗…）：不管空不空都直接摆成这个方块，
-          绝对不再往外面套一层箱子 */
-    if (iname && isContainerBlockName(iname)) {
-      const full = normId(iname);
-      let states = {};
-      const blk = d.Block && d.Block.t === 'compound' ? d.Block.v : null;
-      if (blk && blk.states && blk.states.t === 'compound') states = blk.states.v;
-      const nbt = {};
-      const srcItems = contents || (topItems || tagItems || null);
-      if (srcItems) nbt.Items = normalizeItems(srcItems);
-      const disp = tag.display && tag.display.t === 'compound' ? tag.display.v : null;
-      if (disp && disp.Name && disp.Name.t === 'string') nbt.CustomName = { t: 'string', v: disp.Name.v };
-      else if (d.CustomName && d.CustomName.t === 'string') nbt.CustomName = { t: 'string', v: d.CustomName.v };
-      for (const k in tag) {
-        if (['Items', 'display', 'Block', 'id', 'x', 'y', 'z'].indexOf(k) >= 0) continue;
-        nbt[k] = tag[k];
-      }
-      return { kind: 'block', id: full, states, nbt: Object.keys(nbt).length ? nbt : null, pos: null };
-    }
-
-    /* ② moving_block 里裹着容器：直接摆那个容器，不再套箱子 */
-    if (iname && isNeverPlace(iname)) {
-      const me = tag.movingEntity && tag.movingEntity.t === 'compound' ? tag.movingEntity.v : null;
-      const mid = me ? strOf(me.id) : '';
-      if (mid && isContainerBlockName(mid)) {
-        const nbt = {};
-        if (me.Items && me.Items.t === 'list') nbt.Items = normalizeItems(me.Items);
-        const nm = me.CustomName && me.CustomName.t === 'string' ? me.CustomName.v
-          : (tag.display && tag.display.t === 'compound' && tag.display.v.Name ? String(tag.display.v.Name.v) : '');
-        if (nm) nbt.CustomName = { t: 'string', v: nm };
-        return { kind: 'block', id: normId(mid), states: {}, nbt: Object.keys(nbt).length ? nbt : null, pos: null };
-      }
-    }
-
-    if (iname && contents && isPlaceableBlock(iname)) {
-      // 装了东西的潜影盒 / 箱子 / 熔炉…：原样摆成那个方块，内容与名字进方块实体
-      const full = normId(iname);
-      let states = {};
-      const blk = d.Block && d.Block.t === 'compound' ? d.Block.v : null;
-      if (blk && blk.states && blk.states.t === 'compound') states = blk.states.v;
-      const nbt = {};
-      nbt.Items = normalizeItems(contents);
-      const disp = tag.display && tag.display.t === 'compound' ? tag.display.v : null;
-      if (disp && disp.Name && disp.Name.t === 'string') nbt.CustomName = { t: 'string', v: disp.Name.v };
-      else if (d.CustomName && d.CustomName.t === 'string') nbt.CustomName = { t: 'string', v: d.CustomName.v };
-      for (const k in tag) {
-        if (['Items', 'display', 'Block', 'id', 'x', 'y', 'z'].indexOf(k) >= 0) continue;
-        nbt[k] = tag[k];
-      }
-      return { kind: 'block', id: full, states, nbt, pos: null };
-    }
-    // 空壳物品（只有名字/没有内容）：统一装进箱子，27 件一箱
-    const src = Object.assign({}, d);
-    delete src.id;
-    if (topItems) delete src.Items;
-    if (src.tag && src.tag.t === 'compound') {
-      const tg = Object.assign({}, src.tag.v);
-      if (tg.Items && tg.Items.t === 'list' && tg.Items.v.length === 0) delete tg.Items;
-      src.tag = { t: 'compound', v: tg };
-    }
-    const it = itemFrom(src);
-    if (opts.itemMode === 'drop') return { kind: 'entity', id: 'minecraft:item', nbt: { Item: it }, pos: null, itemOf: strOf(d.Name) };
-    return { kind: 'item', id: normId(opts.defaultItemBlock || 'minecraft:chest'), nbt: { Items: normalizeItems({ t: 'list', v: [it] }) }, pos: null, itemOf: strOf(d.Name) };
-  }
-  if (id && isBlockEntityId(id)) {
-    const nbt = Object.assign({}, d); delete nbt.id;
+  /* 方块实体 id（箱子/潜影盒/命令方块… 自带 id）：直接摆这个方块 */
+  if (id && isBlockEntityId(id) && !isItem) {
+    const nbt = Object.assign({}, d);
+    delete nbt.id; delete nbt.x; delete nbt.y; delete nbt.z;
     return { kind: 'block', id: normId(id), states: {}, nbt, pos: null };
   }
-  if (id && !isBlockEntityId(id)) {
-    const nbt = Object.assign({}, d); delete nbt.identifier; delete nbt.Identifier; delete nbt.id;
+  if (id && isItem) {
+    delete d.id;                       /* 物品自带的 id 先剥掉，交给下面的物品分支 */
+  } else if (id) {
+    const nbt = Object.assign({}, d);
+    delete nbt.identifier; delete nbt.Identifier; delete nbt.id;
     return { kind: 'entity', id: normId(id), nbt, pos: null };
   }
-  // 没有 id：按用户选择的兜底方式
-  const behavior = opts.noIdBehavior || 'chest';
-  if (behavior === 'chest' && opts.itemMode === 'drop') {
-    return { kind: 'entity', id: 'minecraft:item', nbt: { Item: { t: 'compound', v: d } }, pos: null };
+
+  if (!id) {
+    if (d.Items && d.Items.t === 'list') {           /* 一堆物品 → 箱子 */
+      d.Items.v.forEach((it, i) => normalizeItemAt(it, i));
+      return { kind: 'block', id: 'minecraft:chest', states: {}, nbt: d, pos: null };
+    }
+    if (d.Item) return { kind: 'entity', id: 'minecraft:item', nbt: d, pos: null };
   }
-  if (behavior === 'chest') {
-    return { kind: 'item', id: normId(opts.defaultItemBlock || 'minecraft:chest'), nbt: { Items: normalizeItems({ t: 'list', v: [{ t: 'compound', v: d }] }) }, pos: null, itemOf: strOf(d.Name) };
+
+  const blkStatesOf = () => {
+    const blk = d.Block && d.Block.t === 'compound' ? d.Block.v : null;
+    return (blk && blk.states && blk.states.t === 'compound') ? blk.states.v : {};
+  };
+  /* 把 items 的 tag 搬进方块实体：Items / CustomName / 其它顶层键（Lock / LootTable / movingEntity…） */
+  const buildBE = (nameFromTagOnly) => {
+    const be = {};
+    const tag = d.tag && d.tag.t === 'compound' ? d.tag.v : null;
+    if (!tag) return be;
+    let items = tag.Items;
+    if (!items) items = d.Items;
+    if (items && items.t === 'list') {
+      items.v.forEach((it, i) => { if (it && it.t === 'compound') normalizeItemAt(it, i); });
+      be.Items = items;
+    }
+    const disp = tag.display && tag.display.t === 'compound' ? tag.display.v : null;
+    let dn = disp ? disp.Name : null;
+    if (!nameFromTagOnly && !dn) dn = d.CustomName;
+    if (dn && dn.t === 'string') be.CustomName = { t: 'string', v: dn.v };
+    for (const k in tag) {
+      if (k === 'Items' || k === 'display' || k === 'Block') continue;
+      if (k === 'id' || k === 'x' || k === 'y' || k === 'z') continue;
+      be[k] = tag[k];
+    }
+    return be;
+  };
+
+  if (isItem) {
+    const full = normId(nameT.v);
+    /* ① 外面已经是容器方块（潜影盒/箱子/桶/漏斗…）：空的也直接摆成这个方块，别再套一层箱子 */
+    if (isContainerBlockName(full)) {
+      const be = buildBE(false);
+      return { kind: 'block', id: full, states: blkStatesOf(), nbt: Object.keys(be).length ? be : null, pos: null, itemOf: full };
+    }
+    /* ② 装了东西、本身又是能摆的方块（moving_block→它代表的方块，网易盒子几乎全是这种） */
+    if (itemFilled && !isNeverPlace(full) && (isContainerBlockName(full) || !!beTableEntry(full))) {
+      const be = buildBE(true);
+      return { kind: 'block', id: full, states: blkStatesOf(), nbt: Object.keys(be).length ? be : null, pos: null, itemOf: full };
+    }
   }
-  if (behavior === 'entity') {
-    return { kind: 'entity', id: normId(opts.defaultEntity || 'minecraft:armor_stand'), nbt: d, pos: null };
+
+  /* 兜底前先确认这坨东西到底像不像一件物品：Name/Block/Items/Item 一个都没有，
+     说明根本不是物品 NBT（比如把 mod 的设置 JSON 丢进来了），跳过并提示，
+     免得硬塞一个没名字的空物件、最后导出成「只有一个空箱子」 */
+  {
+    const nm0 = d.Name;
+    const hasName = !!(nm0 && nm0.t === 'string' && nm0.v);
+    const hasBlock = !!(d.Block || d.Items || d.Item);
+    if (!isItem && !hasName && !hasBlock) {
+      warnings.push('这段内容不是物品 NBT，已跳过（没找到 Name / Block / Items）');
+      return null;
+    }
   }
-  if (behavior === 'block') {
-    return { kind: 'block', id: normId(opts.defaultBlock || 'minecraft:chest'), states: {}, nbt: d, pos: null };
+
+  /* 其它物品：按 27 件一箱合并（mergeItemEntries 负责分箱） */
+  const item = val;
+  if (isItem) {
+    normalizeItemAt(item, 0);
+  } else {
+    if (!d.Name && d.id) d.Name = d.id;
+    delete d.id;
+    if (!d.Count) d.Count = { t: 'byte', v: 1 };
+    if (!d.Slot) d.Slot = { t: 'byte', v: 0 };
+    if (!d.Damage) d.Damage = { t: 'short', v: 0 };
   }
-  warnings.push('缺少 id，已跳过：' + short(JSON.stringify(Object.keys(d)), 40));
-  return null;
+  const nm = d.Name;
+  const extraName = (nm && nm.t === 'string') ? nm.v : '';
+  if (opts.itemMode === 'drop') {
+    return { kind: 'entity', id: 'minecraft:item', nbt: { Item: item }, pos: null, itemOf: extraName };
+  }
+  return { kind: 'item', id: 'minecraft:chest', nbt: { Items: { t: 'list', v: [item] } }, pos: null, itemOf: extraName };
 }
 
 function normalizeItems(list) {
@@ -999,7 +1252,9 @@ function parseDirective(line, opts, warnings) {
   const kind = line.slice(1, sp === -1 ? undefined : sp).toLowerCase();
   const rest = tokenizeLine(sp === -1 ? '' : line.slice(sp + 1));
   if (!rest.length) { warnings.push('指令为空：' + short(line, 40)); return null; }
-  const id = rest[0];
+  const bt = parseBlockToken(rest[0]);
+  const id = bt.id;
+  const stt = bt.states || {};
   const nums = [];
   let k = 1;
   while (k < rest.length && nums.length < 3 && /^[~\-+.\d]/.test(rest[k])) { nums.push(rest[k]); k++; }
@@ -1015,11 +1270,51 @@ function parseDirective(line, opts, warnings) {
   }
   if (kind === 'entity') return { kind: 'entity', id: normId(id), nbt, pos, rel };
   if (kind === 'item') {
-    const it = itemFrom(nbt);
-    if (opts.itemMode === 'drop') return { kind: 'entity', id: 'minecraft:item', nbt: { Item: it }, pos, itemOf: strOf(nbt.Name) };
-    return { kind: 'item', id: normId(opts.defaultItemBlock || 'minecraft:chest'), nbt: { Items: normalizeItems({ t: 'list', v: [it] }) }, pos, itemOf: strOf(nbt.Name) };
+    /* 与 C 端一致：@item 是真物品，交给 snbtToEntry 统一判定（空壳装箱 / 装东西的盒子摆方块）。
+       Name 永远排第一，后面按给的 NBT 顺序追加，最后补 Slot/Damage。 */
+    const item = { Name: { t: 'string', v: normId(id) } };
+    for (const kk in nbt) item[kk] = nbt[kk];
+    const tagItem = { t: 'compound', v: item };
+    normalizeItemAt(tagItem, 0);
+    const e = snbtToEntry(tagItem, opts, warnings);
+    if (!e) return null;
+    if (pos) { e.pos = pos; e.rel = rel; }
+    return e;
   }
-  return { kind: 'block', id: normId(id), states: {}, nbt, pos, rel };
+  return { kind: 'block', id: normId(id), states: stt, nbt, pos, rel };
+}
+
+
+/* 把条目模型写回文本：@block id[状态] [x y z] {nbt} —— 自己能再读回来 */
+function statesText(states) {
+  const keys = states ? Object.keys(states) : [];
+  if (!keys.length) return '';
+  return '[' + keys.map((k) => {
+    const v = states[k];
+    if (typeof v === 'string' && /^[A-Za-z0-9_:.\-]+$/.test(v)) return k + '=' + v;
+    return k + '=' + v;
+  }).join(',') + ']';
+}
+
+function entriesToText(entries) {
+  const out = [];
+  for (const e of entries) {
+    const nbt = e.nbt && Object.keys(e.nbt).length
+      ? ' {' + Object.keys(e.nbt).map((k) => k + ':' + tagToSNBT(e.nbt[k], 0)).join(',') + '}'
+      : '';
+    if (e.kind === 'entity') {
+      const pos = Array.isArray(e.pos) ? ' ' + e.pos.join(' ') : '';
+      out.push('@entity ' + e.id + pos + nbt);
+      continue;
+    }
+    if (e.kind === 'item') {
+      out.push('@block ' + e.id + statesText(e.states) + nbt);
+      continue;
+    }
+    const pos = Array.isArray(e.pos) ? ' ' + e.pos.join(' ') : '';
+    out.push('@block ' + e.id + statesText(e.states) + pos + nbt);
+  }
+  return out.join('\n') + '\n';
 }
 
 function parseSetblock(tokens, opts, warnings) {
@@ -1095,23 +1390,11 @@ function parseSummon(tokens, opts, warnings) {
 }
 
 function parseGive(tokens, opts, warnings) {
-  if (tokens.length < 2) { warnings.push('give 参数不足'); return null; }
-  const name = tokens[1];
-  let count = 1;
-  let nbt = {};
-  for (let i = 2; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (/^\d+$/.test(t)) { count = parseInt(t, 10); continue; }
-    if (t.startsWith('{')) {
-      try { nbt = parseSNBT(tokens.slice(i).join(' ')).v; } catch (e) { warnings.push('give NBT 解析失败：' + e.message); }
-      break;
-    }
-  }
-  const item = Object.assign({}, nbt);
-  item.Name = { t: 'string', v: normId(name) };
-  item.Count = { t: 'byte', v: Math.max(1, Math.min(255, count)) };
-  if (opts.itemMode === 'drop') return { kind: 'entity', id: 'minecraft:item', nbt: { Item: { t: 'compound', v: item } }, pos: null, itemOf: normId(name) };
-  return { kind: 'item', id: normId(opts.defaultItemBlock || 'minecraft:chest'), nbt: { Items: normalizeItems({ t: 'list', v: [{ t: 'compound', v: item }] }) }, pos: null, itemOf: normId(name) };
+  /* /give 是「发物品」：给的东西没法变成结构里的方块摆放。
+     以前是套一台箱子（背包里的物品），可玩家输入 /give 想要的从来不是这个，
+     还会被误当成「箱子结构」。用户明确要求：这类指令不识别，直接跳过并提示。 */
+  warnings.push('/give 是给物品的指令，没有方块/实体摆放信息，已跳过');
+  return null;
 }
 
 function parseFill(tokens, opts, warnings) {
@@ -1133,13 +1416,84 @@ function parseFill(tokens, opts, warnings) {
 }
 
 /* ================= 条目 -> 结构（自动排列） ================= */
+/* 写了坐标就算有坐标（~ 相对写法也按同一出发点摆，不参与自动排列） */
 function isAbs(e) {
-  return Array.isArray(e.pos) && e.pos.length === 3 && !e.rel && e.pos.every((n) => n != null && !Number.isNaN(n));
+  return Array.isArray(e.pos) && e.pos.length === 3 && e.pos.every((n) => n != null && !Number.isNaN(n));
+}
+
+
+/* ================= 盒子里裹着的实体（tag.movingEntity.Occupants）展开成真结构实体 =================
+   网易那类「制裁盒子」把成百上千个命令方块矿车塞在箱子的 Occupants 里，
+   只摆箱子的话游戏放出来什么都不会发生，必须把每条 Occupants 都写成实体。
+   这里和 C 端一行一行对齐：位置错开算法、跳过 player、SaveData 克隆、identifier 补齐。 */
+let g_occSeq = 0;
+function cloneTag(t) {
+  if (!t || typeof t !== 'object') return t;
+  switch (t.t) {
+    case 'compound': {
+      const o = {};
+      for (const k in t.v) o[k] = cloneTag(t.v[k]);
+      return { t: 'compound', v: o };
+    }
+    case 'list': return { t: 'list', v: t.v.map(cloneTag) };
+    case 'byte_array': case 'int_array': case 'long_array': return { t: t.t, v: t.v.slice() };
+    default: return { t: t.t, v: t.v };
+  }
+}
+function emitOccupantsComp(st, holder, x, y, z) {
+  /* holder 是本工程里那种「裸字典」形式的复合（entry.nbt / item.tag 都是裸字典） */
+  if (!holder || typeof holder !== 'object') return 0;
+  const me = holder.t === 'compound' ? holder.v.movingEntity : holder.movingEntity;
+  if (!me || me.t !== 'compound') return 0;
+  const occ = me.v.Occupants;
+  if (!occ || occ.t !== 'list') return 0;
+  let added = 0;
+  for (const o of occ.v) {
+    if (!o || o.t !== 'compound') continue;
+    const ai = o.v.ActorIdentifier, sd = o.v.SaveData;
+    let id = '';
+    if (ai && ai.t === 'string' && ai.v) {
+      let tmp = String(ai.v);
+      const lt = tmp.indexOf('<');
+      if (lt >= 0) tmp = tmp.slice(0, lt);
+      id = normId(tmp);
+    }
+    if (!id && sd && sd.t === 'compound') {
+      const di = sd.v.identifier;
+      if (di && di.t === 'string') id = normId(di.v);
+    }
+    if (!id || id === 'minecraft:player') continue;
+    const nb = (sd && sd.t === 'compound') ? cloneTag(sd).v : {};
+    if (!nb.identifier) nb.identifier = { t: 'string', v: id };
+    g_occSeq++;
+    const ox = 0.1 + 0.8 * ((g_occSeq * 37) % 100) / 100;
+    const oz = 0.1 + 0.8 * ((g_occSeq * 61) % 100) / 100;
+    const px = x + ox, py = y, pz = z + oz;
+    nb.Pos = { t: 'list', v: [{ t: 'float', v: px }, { t: 'float', v: py }, { t: 'float', v: pz }] };
+    st.addEntity(id, [px, py, pz], nb);
+    added++;
+  }
+  return added;
+}
+function emitMovingEntities(st, nbt, x, y, z) {
+  if (!nbt || typeof nbt !== 'object') return 0;
+  const body = nbt.t === 'compound' ? nbt.v : nbt;
+  let added = emitOccupantsComp(st, body, x, y, z);
+  const items = body.Items;
+  if (items && items.t === 'list') {
+    for (const it of items.v) {
+      if (!it || it.t !== 'compound') continue;
+      const tg = it.v.tag;
+      if (tg) added += emitOccupantsComp(st, tg.v ? tg.v : tg, x, y, z);
+    }
+  }
+  return added;
 }
 
 function buildStructure(entries, opts) {
+  g_occSeq = 0;   /* 每次从 0 开始，同一文本每次生成字节完全一致 */
+
   const st = new Structure();
-  st.padUp = true;
   const spacing = Math.max(0, Math.min(16, opts.spacing ?? 1));
   const cols = Math.max(1, Math.min(64, opts.cols ?? 8));
   const used = new Set();
@@ -1157,6 +1511,9 @@ function buildStructure(entries, opts) {
   };
 
   for (const e of entries) {
+    /* 只认真正的方块/实体条目。「结构 NBT 根」这类整份结构条目不能当方块生成，
+       否则会输出一个叫 minecraft:结构 NBT 根 的废方块（文本模式下误点生成踩过这个坑） */
+    if (e.kind !== 'block' && e.kind !== 'entity' && e.kind !== 'item') continue;
     const abs = isAbs(e);
     let p;
     if (abs) p = e.pos.map((n) => Number(n));
@@ -1164,9 +1521,15 @@ function buildStructure(entries, opts) {
     markUsed(abs ? p : [p[0], 0, p[2]]);
 
     if (e.kind === 'entity') {
-      st.addEntity(e.id, [abs ? p[0] : p[0] + 0.5, abs ? p[1] : p[1], abs ? p[2] : p[2] + 0.5], e.nbt);
+      const cen = !abs || e.rel; /* 相对坐标召唤的实体落在方块中心 */
+      st.addEntity(e.id, [cen ? p[0] + 0.5 : p[0], p[1], cen ? p[2] + 0.5 : p[2]], e.nbt);
     } else {
-      st.setBlock(Math.round(p[0]), Math.round(p[1]), Math.round(p[2]), e.id, e.states, e.nbt);
+      /* 与 C 端一致用 floor（不是四舍五入），负坐标才对得上 */
+      const bx = Math.floor(p[0]), by = Math.floor(p[1]), bz = Math.floor(p[2]);
+      st.setBlock(bx, by, bz, e.id, e.states, e.nbt);
+      /* 盒子里装着的东西只保留为方块数据，不再额外铺成一堆矿车摆出来
+         （用户要求：生成的就该是文本里那件东西本身，一个方块，别多出矿车） */
+      void emitMovingEntities;
     }
   }
   return st;
@@ -1203,6 +1566,13 @@ function structureFromNBTText(root) {
   if (!bpal) return null;
 
   const S = new Structure();
+  /* 原文件 palette 里 air 的 version 原样带走，别用当前常量覆盖（那是别人存档里的值） */
+  for (const pe of bpal) {
+    if (pe && pe.t === 'compound' && strOf(pe.v.name) === 'minecraft:air' && pe.v.version && pe.v.version.t === 'int') {
+      S.airVersion = pe.v.version.v;
+      break;
+    }
+  }
   const total = sx * sy * sz;
   const slotX = sy * sz;
   for (let p = 0; p < total; p++) {
@@ -1216,7 +1586,8 @@ function structureFromNBTText(root) {
     const y = Math.floor(rem / sz), z = rem % sz;
     let states = {};
     if (pe.v.states && pe.v.states.t === 'compound') states = Object.assign({}, pe.v.states.v);
-    S.setBlock(x, y, z, nm, states, null);
+    const ver = pe.v.version && pe.v.version.t === 'int' ? pe.v.version.v : null;
+    S.setBlock(x, y, z, nm, states, null, true, ver);
   }
   // 方块实体：箱子内容、牌子文字、命令方块指令…原样保留
   const bpd = palDef ? palDef.block_position_data : null;
@@ -1252,6 +1623,25 @@ function structureFromNBTText(root) {
   if (S.blocks.size || S.entities.length) { S.fixedSize = [sx, sy, sz]; return S; }
   return null;
 }
+/* 按内容判定文本类型（与 exe 的 g_textKind 同一套加权规则）：
+   0 空 / 1 国际文本 / 2 网易文本。扩展名一律不看。 */
+function detectTextKind(text) {
+  if (!text) return 0;
+  const t = String(text);
+  if (!t.trim()) return 0;
+  let w = 0;
+  if (t.indexOf('"newItemName"') >= 0) w += 3;
+  if (t.indexOf('"__type__"') >= 0) w += 1;
+  if (t.indexOf('"__value__"') >= 0) w += 1;
+  if (t.indexOf('"userData"') >= 0) w += 1;
+  if (t.indexOf('ModItemId:') >= 0) w += 2;
+  if (t.indexOf('ModId:') >= 0) w += 2;
+  if (t.indexOf('facing_direction:') >= 0) w += 1;
+  if (t.indexOf('version:180') >= 0) w += 1;
+  if (t.indexOf('minecraft:cardinal_direction') >= 0) w -= 1;
+  return w >= 2 ? 2 : 1;
+}
+
 function structureTextToStructure(text) {
   if (!text) return null;
   let t = text.replace(/^[\s\uFEFF]+/, '');
@@ -1308,14 +1698,15 @@ function readNBT(bytes) {
         return { t: 'list', v: a };
       }
       case 10: {
-        const o = {};
+        const o = {}, ord = [];
         for (;;) {
           const tt = dv.getUint8(p); p += 1;
           if (tt === 0) break;
           const k = rdStr();
+          ord.push(k);
           o[k] = payload(tt);
         }
-        return { t: 'compound', v: o };
+        return { t: 'compound', v: o, ord };
       }
       case 11: { const n = dv.getInt32(p, true); p += 4; const a = []; for (let k = 0; k < n; k++) { a.push(dv.getInt32(p, true)); p += 4; } return { t: 'int_array', v: a }; }
       case 12: { const n = dv.getInt32(p, true); p += 4; const a = []; for (let k = 0; k < n; k++) { a.push(Number(dv.getBigInt64(p, true))); p += 8; } return { t: 'long_array', v: a }; }
@@ -1372,5 +1763,5 @@ function tagToSNBT(tag, indent) {
 
 /* 导出接口（Node 测试用） */
 if (typeof module !== 'undefined') {
-  module.exports = { parseSNBT, Parser, Structure, writeNBT, makeZip, parseLines, buildStructure, normId, isBlockEntityId, structureTextToStructure, mergeItemEntries, isPlaceableBlock, readNBT, tagToSNBT };
+  module.exports = { setNeteaseMode, detectTextKind, parseSNBT, Parser, Structure, writeNBT, makeZip, parseLines, buildStructure, normId, isBlockEntityId, structureTextToStructure, mergeItemEntries, isPlaceableBlock, readNBT, tagToSNBT };
 }

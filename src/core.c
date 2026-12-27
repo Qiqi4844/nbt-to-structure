@@ -148,8 +148,75 @@ static void list_add(Tag *l, Tag *v) {
 }
 static Tag *tag_list(void) { return tag_new(T_LIST); }
 
+/* ---------------- NBT 编辑器：改名 / 改类型 / 列表内移动 ----------------
+   这三个是纯数据操作，GUI 与单测共用；返回 0 = 没变，>0 = 改好了，<0 = 不能改 */
+static int nbt_rename_key(Tag *c, int idx, const char *nn, char *err, size_t ecap) {
+    if (!c || c->t != T_COMPOUND || idx < 0 || idx >= c->nkeys) {
+        if (err) snprintf(err, ecap, "位置不对，刷新后再试");
+        return -1;
+    }
+    if (!nn || !*nn) { if (err) snprintf(err, ecap, "名字不能是空的"); return -1; }
+    if (!strcmp(c->keys[idx], nn)) return 0;
+    for (int i = 0; i < c->nkeys; i++) {
+        if (i != idx && !strcmp(c->keys[i], nn)) {
+            if (err) snprintf(err, ecap, "同一个复合里已经有这个名字了");
+            return -1;
+        }
+    }
+    char *nk = strdup(nn);
+    if (!nk) { if (err) snprintf(err, ecap, "内存不够"); return -1; }
+    free(c->keys[idx]);
+    c->keys[idx] = nk;          /* 只换名字，值和位置都不动 */
+    return 1;
+}
+
+/* 标量之间换类型：数值按数值带过去，转字符串写十进制文本 */
+static int nbt_retype_tag(Tag *t, int nt) {
+    if (!t) return -1;
+    if (t->t == T_LIST || t->t == T_COMPOUND || t->t == T_BYTE_ARRAY ||
+        t->t == T_INT_ARRAY || t->t == T_LONG_ARRAY) return -2;
+    if (nt == T_LIST || nt == T_COMPOUND || nt == T_BYTE_ARRAY ||
+        nt == T_INT_ARRAY || nt == T_LONG_ARRAY) return -2;
+    if (t->t == nt) return 0;
+    long long iv = 0;
+    double dv = 0;
+    if (t->t == T_STRING) { dv = atof(t->s ? t->s : ""); iv = (long long)dv; }
+    else if (t->t == T_FLOAT || t->t == T_DOUBLE) { dv = t->d; iv = (long long)t->d; }
+    else { iv = t->i; dv = (double)t->i; }
+    if (nt == T_STRING) {
+        char num[80];
+        if (t->t == T_STRING) snprintf(num, sizeof(num), "%s", t->s ? t->s : "");
+        else if (t->t == T_FLOAT) snprintf(num, sizeof(num), "%g", (double)(float)dv);
+        else if (t->t == T_DOUBLE) snprintf(num, sizeof(num), "%g", dv);
+        else snprintf(num, sizeof(num), "%lld", iv);
+        free(t->s);
+        t->s = strdup(num);
+        t->t = T_STRING; t->i = 0; t->d = 0;
+        return 1;
+    }
+    if (nt == T_BYTE) iv = (int8_t)iv;
+    else if (nt == T_SHORT) iv = (int16_t)iv;
+    else if (nt == T_INT) iv = (int32_t)iv;
+    free(t->s); t->s = NULL;
+    t->t = nt;
+    t->i = iv;
+    t->d = (nt == T_FLOAT || nt == T_DOUBLE) ? dv : 0;
+    return 1;
+}
+
+/* 列表里把第 idx 项挪 delta（-1 上移 / +1 下移） */
+static int nbt_move_item(Tag *l, int idx, int delta) {
+    if (!l || l->t != T_LIST) return -1;
+    int j = idx + delta;
+    if (idx < 0 || idx >= l->nitems || j < 0 || j >= l->nitems) return -1;
+    Tag *tmp = l->items[idx];
+    l->items[idx] = l->items[j];
+    l->items[j] = tmp;
+    return 1;
+}
+
 /* ---------------- SNBT 解析（Mojangson） ---------------- */
-typedef struct { const char *s; size_t i, n; char err[200]; } P;
+typedef struct { const char *s; size_t i, n; char err[200]; int eofStr; int soft; } P;
 
 static void p_ws(P *p) { while (p->i < p->n && (p->s[p->i] == ' ' || p->s[p->i] == '\t' || p->s[p->i] == '\r' || p->s[p->i] == '\n')) p->i++; }
 static char p_peek(P *p) { p_ws(p); return p->i < p->n ? p->s[p->i] : 0; }
@@ -213,7 +280,9 @@ static char *p_string(P *p) {
             p->i++;
         }
     }
-    snprintf(p->err, sizeof(p->err), "字符串没有闭合");
+    /* 读到文本末尾还没闭合：多半是复制/导出时把最后那个引号截掉了（网易文本很常见）。
+       不整份判失败：先收下这段，留给 p_compound 去补救 key:value 这种尾巴 */
+    p->eofStr = 1;
     b_u8(&b, 0);
     return (char *)b.p;
 }
@@ -230,14 +299,34 @@ static char *p_key(P *p) {
     return k;
 }
 
+static Tag *p_scalar_token(P *p, const char *tok);
+
 static Tag *p_compound(P *p) {
     p->i++; /* { */
     Tag *c = tag_comp();
     for (;;) {
         char ch = p_peek(p);
         if (ch == '}') { p->i++; return c; }
-        if (ch == 0) { snprintf(p->err, sizeof(p->err), "复合标签没有闭合（缺 }）"); return c; }
+        if (ch == 0) {   /* 文本到这儿就断了：已经读到的先收下，别整份丢弃 */
+            snprintf(p->err, sizeof(p->err), "复合标签没有闭合（缺 }）");
+            p->soft = 1;
+            return c;
+        }
         char *k = p_key(p);
+        if (p->eofStr) {
+            /* 尾巴被截成一个没闭合的字符串，典型就是 "minecraft:keep_on_death:1b}}]}
+               少了 key 后面那个引号。这里按最后一个冒号拆成 键:值，能救回来多少算多少 */
+            char *colon = strrchr(k, ':');
+            p->eofStr = 0;
+            p->soft = 1;
+            p->i = p->n;
+            if (colon && colon != k && colon[1]) {
+                *colon = 0;
+                comp_set(c, k, p_scalar_token(p, colon + 1));
+            }
+            free(k);
+            return c;
+        }
         if (p_peek(p) != ':') { snprintf(p->err, sizeof(p->err), "缺少冒号"); free(k); return c; }
         p->i++;
         Tag *v = p_value(p);
@@ -265,7 +354,7 @@ static Tag *p_list(P *p) {
         for (;;) {
             char c = p_peek(p);
             if (c == ']') { p->i++; break; }
-            if (c == 0) { snprintf(p->err, sizeof(p->err), "数组没有闭合"); break; }
+            if (c == 0) { snprintf(p->err, sizeof(p->err), "数组没有闭合"); p->soft = 1; break; }
             Tag *v = p_value(p);
             if (!p_is_int(p, v)) { snprintf(p->err, sizeof(p->err), "数组中出现了非整数"); break; }
             if (n >= cap) { cap *= 2; arr = (int32_t *)realloc(arr, sizeof(int32_t) * cap); }
@@ -280,7 +369,7 @@ static Tag *p_list(P *p) {
     for (;;) {
         char c = p_peek(p);
         if (c == ']') { p->i++; return l; }
-        if (c == 0) { snprintf(p->err, sizeof(p->err), "列表没有闭合（缺 ]）"); return l; }
+        if (c == 0) { snprintf(p->err, sizeof(p->err), "列表没有闭合（缺 ]）"); p->soft = 1; return l; }
         list_add(l, p_value(p));
         char c2 = p_peek(p);
         if (c2 == ',') { p->i++; continue; }
@@ -347,11 +436,11 @@ static Tag *p_value(P *p) {
 
 /* 返回解析结果（失败返回 NULL 并写入 err） */
 static Tag *parse_snbt(const char *text, char *err, size_t errlen) {
-    P p = { text, 0, strlen(text), "" };
+    P p; p.s = text; p.i = 0; p.n = strlen(text); p.err[0] = 0; p.eofStr = 0; p.soft = 0;
     Tag *v = p_value(&p);
     p_ws(&p);
     if (!p.err[0] && p.i != p.n) snprintf(p.err, sizeof(p.err), "内容后还有多余文本");
-    if (p.err[0]) {
+    if (p.err[0] && !(p.soft && v)) {          /* 只截了个尾巴的，收下已解析的部分 */
         if (err) snprintf(err, errlen, "%s", p.err);
         return NULL;
     }
@@ -393,13 +482,21 @@ static void entries_free_ex(Entries *es, int free_tags) {
 }
 static void entries_free(Entries *es) { entries_free_ex(es, 0); }
 
+/* 网易版的方块表里没有 undyed_shulker_box / white_shulker_box 这套新 ID，
+   写进去游戏按未知方块处理，摆出来就是个白色占位立方体（看着像倒扣的箱子）。
+   网易版认的是老 ID minecraft:shulker_box（官方表里它一直是 white_shulker_box 的
+   alias，1.16 到 1.21.130 都能解析）。国际版仍写 undyed_shulker_box。 */
+int g_block_netease = 0;
+void core_set_netease(int v) { g_block_netease = v ? 1 : 0; }
+
 static void norm_id(const char *in, char *out, size_t n) {
     if (!in[0]) { out[0] = 0; return; }
     if (strchr(in, ':')) snprintf(out, n, "%s", in);
     else snprintf(out, n, "minecraft:%s", in);
-    /* 基岩版没有不带颜色的 shulker_box，只有 undyed_shulker_box */
     if (!strcmp(out, "minecraft:shulker_box") || !strcmp(out, "shulker_box"))
         snprintf(out, n, "minecraft:undyed_shulker_box");
+    if (g_block_netease && !strcmp(out, "minecraft:undyed_shulker_box"))
+        snprintf(out, n, "minecraft:white_shulker_box");
 }
 
 /* ================= 方块完整状态表 =================
@@ -409,8 +506,10 @@ static void norm_id(const char *in, char *out, size_t n) {
  * 版本号：(大<<24)|(次<<16)|(修订<<8)|构建，18153475 = 1.21.0.3
  * 不能比玩家游戏版本新（会被当未知方块→空气），也不能太旧。 */
 #define BLOCK_VERSION 18153475
+#define WHITE_SHULKER_VERSION 18168865   /* 白色潜影盒实测正立的版本号 */
 
 #include "states_data.h"
+#include "blockids.h"
 
 typedef struct { char *name, *beid; int n; char **k, **v; } StateDef;
 static StateDef *g_sd = NULL;
@@ -456,31 +555,58 @@ static StateDef *state_lookup(const char *fullname) {
     return NULL;
 }
 
-/* 方块实体 id（Bedrock 用 Chest / ShulkerBox 这种，不是 minecraft:chest） */
+/* 方块实体 id（Bedrock 用 Chest / ShulkerBox 这种，不是 minecraft:chest）
+   与网页版 core.js 的 blockEntityId 保持一致：查表 → 名字映射 → 驼峰兜底
+   以前未知方块一律回 Chest，导致告示牌/床/旗帜/烟熏炉这类方块实体被游戏丢掉 */
+static const char *be_id_map(const char *shortid) {
+    static const char *kv[] = {
+        "chest","Chest","trapped_chest","Chest","ender_chest","EnderChest","barrel","Barrel",
+        "furnace","Furnace","lit_furnace","Furnace","blast_furnace","BlastFurnace","lit_blast_furnace","BlastFurnace",
+        "smoker","Smoker","lit_smoker","Smoker","hopper","Hopper","dispenser","Dispenser","dropper","Dropper",
+        "brewing_stand","BrewingStand","enchanting_table","EnchantTable","beacon","Beacon","jukebox","Jukebox",
+        "lectern","Lectern","campfire","Campfire","soul_campfire","Campfire","bell","Bell","conduit","Conduit",
+        "cauldron","Cauldron","comparator","Comparator","daylight_detector","DaylightDetector",
+        "noteblock","Music","note_block","Music","flower_pot","FlowerPot","skull","Skull","head","Skull",
+        "bed","Bed","banner","Banner","sign","Sign","standing_sign","Sign","wall_sign","Sign",
+        "hanging_sign","Sign","hanging_wall_sign","Sign","structure_block","StructureBlock","jigsaw","JigsawBlock",
+        "command_block","CommandBlock","chain_command_block","CommandBlock","repeating_command_block","CommandBlock",
+        "moving_block","MovingBlock","movingblock","MovingBlock","piston","PistonArm","sticky_piston","PistonArm",
+        "chiseled_bookshelf","ChiseledBookshelf","decorated_pot","DecoratedPot","crafter","Crafter",
+        "trial_spawner","TrialSpawner","vault","Vault","sculk_sensor","SculkSensor",
+        "calibrated_sculk_sensor","CalibratedSculkSensor","end_gateway","EndGateway",
+        "beehive","Beehive","bee_nest","Beehive","mob_spawner","MobSpawner", NULL, NULL
+    };
+    for (int i = 0; kv[i]; i += 2) if (strcmp(shortid, kv[i]) == 0) return kv[i + 1];
+    return NULL;
+}
+
+/* 未知方块：把 minecraft:xxx_yyy 变成 XxxYyy（跟网页版一样），别再硬塞 Chest */
+static const char *be_id_camel(const char *shortid) {
+    static char buf[64];
+    int o = 0;
+    int up = 1;
+    for (const char *p = shortid; *p && o < 62; p++) {
+        char c = *p;
+        if (c == '_') { up = 1; continue; }
+        if (up && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        buf[o++] = c;
+        up = 0;
+    }
+    buf[o] = 0;
+    return o ? buf : "Chest";
+}
+
 static const char *be_id_for(const char *fullname) {
     StateDef *d = state_lookup(fullname);
-    if (d && d->beid) return d->beid;
+    if (d && d->beid && d->beid[0]) return d->beid;
     const char *s = strrchr(fullname, ':');
     s = s ? s + 1 : fullname;
-    if (strcmp(s, "chest") == 0 || strcmp(s, "trapped_chest") == 0) return "Chest";
-    if (strcmp(s, "ender_chest") == 0) return "EnderChest";
-    if (strcmp(s, "barrel") == 0) return "Barrel";
-    if (strstr(s, "shulker_box")) return "ShulkerBox";
-    if (strstr(s, "furnace") == s || strcmp(s, "lit_furnace") == 0) return "Furnace";
-    if (strcmp(s, "hopper") == 0) return "Hopper";
-    if (strcmp(s, "dispenser") == 0) return "Dispenser";
-    if (strcmp(s, "dropper") == 0) return "Dropper";
-    if (strstr(s, "command_block")) return "CommandBlock";
-    if (strcmp(s, "moving_block") == 0 || strcmp(s, "moving_piston") == 0) return "MovingBlock";
-    if (strcmp(s, "piston") == 0 || strcmp(s, "sticky_piston") == 0) return "PistonArm";
-    if (strcmp(s, "beacon") == 0) return "Beacon";
-    if (strcmp(s, "jukebox") == 0) return "Jukebox";
-    if (strcmp(s, "lectern") == 0) return "Lectern";
-    if (strcmp(s, "brewing_stand") == 0) return "BrewingStand";
-    if (strcmp(s, "enchanting_table") == 0) return "EnchantTable";
-    if (strcmp(s, "conduit") == 0) return "Conduit";
-    if (strcmp(s, "bell") == 0) return "Bell";
-    return "Chest";
+    const char *m = be_id_map(s);
+    if (m) return m;
+    size_t L = strlen(s);
+    if (L >= 11 && strcmp(s + (L - 11), "shulker_box") == 0) return "ShulkerBox";
+    if (L >= 10 && strcmp(s + (L - 10), "shulkerbox") == 0) return "ShulkerBox";
+    return be_id_camel(s);
 }
 
 static double state_num(const Tag *t) {
@@ -501,11 +627,18 @@ static double state_num(const Tag *t) {
 static Tag *full_states(const char *fullname, Tag *given) {
     StateDef *d = state_lookup(fullname);
     Tag *out = tag_comp();
-    /* 潜影盒：显式写 facing_direction=1（开口朝上），否则游戏按默认摆成朝下 */
+    /* 潜影盒：国际版（基岩原版）潜影盒没有任何朝向 state，只有染色用独立 ID。
+       之前为了“摆正”写 facing_direction=1，反而写进了不存在的 state，游戏渲染成倒置。
+       这里一律输出空 states，交给游戏用默认状态（正立、开口朝上）摆。 */
     if (strstr(fullname, "shulker_box")) {
-        /* 不管文本里写的是几，潜影盒一律开口朝上 */
-        (void)given;
-        comp_set(out, "facing_direction", tag_int(1));
+        /* 原文件自带的 states 原样保留（老存档会带 facing_direction），
+           只有我们自己新建的（given 为空）才留空，避免写出不存在的 state。 */
+        if (given && given->t == T_COMPOUND) {
+            for (int i = 0; i < given->nkeys; i++) comp_set(out, given->keys[i], given->vals[i]);
+        }
+        /* 潜影盒只有一个状态（1.21.120/130 官方表 min==max），没有朝向属性。
+           多写一个不存在的 state，registry 查不到就退化成「未知方块」占位模型，
+           看起来就是倒扣的箱子。必须空 states。 */
         return out;
     }
     if (!d || d->n == 0) {
@@ -707,33 +840,8 @@ static void snbt_to_entry(Tag *v, Entries *es) {
             return;
         }
 
-        /* ② moving_block 里如果裹着一个容器，也是一样的道理：直接摆那个容器 */
-        if (is_never_place(full)) {
-            Tag *tag = comp_get(v, "tag");
-            Tag *me = tag && tag->t == T_COMPOUND ? comp_get(tag, "movingEntity") : NULL;
-            Tag *mid = me && me->t == T_COMPOUND ? comp_get(me, "id") : NULL;
-            if (mid && mid->t == T_STRING && is_container_block(mid->s)) {
-                e.kind = K_BLOCK;
-                norm_id(mid->s, e.id, sizeof(e.id));
-                Tag *be = tag_comp();
-                Tag *its = comp_get(me, "Items");
-                if (its && its->t == T_LIST) {
-                    for (int i = 0; i < its->nitems; i++)
-                        if (its->items[i] && its->items[i]->t == T_COMPOUND) normalize_item(its->items[i], i);
-                    comp_set(be, "Items", its);
-                }
-                Tag *dn = comp_get(me, "CustomName");
-                if (!dn && tag) {
-                    Tag *disp = comp_get(tag, "display");
-                    dn = disp && disp->t == T_COMPOUND ? comp_get(disp, "Name") : NULL;
-                }
-                if (dn && dn->t == T_STRING) comp_set(be, "CustomName", tag_str(dn->s));
-                e.nbt = be->nkeys ? be : NULL;
-                ent_add(es, e);
-                return;
-            }
-        }
-
+        /* ② moving_block：它「代表的那个方块」在 movingBlock.name 里（网易盒子几乎全是这种），
+              摆成那个方块，并且把 movingEntity 一起带上——生成结构时会展开成真实体 */
         if (item_filled && !is_never_place(full) && (is_container_block(full) || state_lookup(full))) {
             e.kind = K_BLOCK;
             snprintf(e.id, sizeof(e.id), "%s", full);
@@ -771,6 +879,19 @@ static void snbt_to_entry(Tag *v, Entries *es) {
         }
     }
 
+    /* 兜底前先确认这坨东西到底像不像一件物品：Name / Block / Items / Item 一个都没有，
+       说明它根本不是物品 NBT（比如把 mod 的设置 JSON 丢进来了），直接跳过并给出提示，
+       免得硬塞一个没名字的空物件、最后导出成“只有一个空箱子” */
+    {
+        Tag *nm0 = comp_get(v, "Name");
+        int has_name = (nm0 && nm0->t == T_STRING && nm0->s[0]);
+        int has_block = comp_get(v, "Block") || comp_get(v, "Items") || comp_get(v, "Item");
+        if (!is_item && !has_name && !has_block) {
+            ent_warn(es, "这段内容不是物品 NBT，已跳过（没找到 Name / Block / Items）");
+            return;
+        }
+    }
+
     /* 其它物品：按 27 件一箱合并装进箱子 */
     {
         Tag *item;
@@ -783,6 +904,7 @@ static void snbt_to_entry(Tag *v, Entries *es) {
             comp_del(item, "id");
             if (!comp_get(item, "Count")) { Tag *c = tag_new(T_BYTE); c->i = 1; comp_set(item, "Count", c); }
             if (!comp_get(item, "Slot")) { Tag *s = tag_new(T_BYTE); s->i = 0; comp_set(item, "Slot", s); }
+            if (!comp_get(item, "Damage")) { Tag *d = tag_new(T_SHORT); d->i = 0; comp_set(item, "Damage", d); }
         }
         if (g_item_drop) {
             e.kind = K_ENTITY;
@@ -890,13 +1012,20 @@ static void parse_block_token(const char *tok, char *id, size_t idlen, Tag **sta
     *states = c;
 }
 
-static void collect_nbt_text(char **toks, int n, int from, char *out, size_t outlen) {
+/* 把指令行里的 NBT 部分拼起来；长度不设上限（以前的 8KB 缓冲会把超长 NBT 截断） */
+static char *collect_nbt_text(char **toks, int n, int from) {
+    size_t need = 0; int cnt = 0;
+    for (int i = from; i < n; i++) if (toks[i][0] == '{') { need += strlen(toks[i]) + 1; cnt++; }
+    if (!cnt) return NULL;
+    char *out = (char *)malloc(need + 1);
+    if (!out) return NULL;
     out[0] = 0;
     for (int i = from; i < n; i++) {
         if (toks[i][0] != '{') continue;
-        size_t used = strlen(out);
-        snprintf(out + used, outlen - used, "%s%s", used ? " " : "", toks[i]);
+        if (out[0]) strcat(out, " ");
+        strcat(out, toks[i]);
     }
+    return out;
 }
 
 static void parse_line_cmd(const char *line, Entries *es) {
@@ -910,89 +1039,21 @@ static void parse_line_cmd(const char *line, Entries *es) {
     for (size_t i = 0; i < cl; i++) { char c = cmd[i]; low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
     low[cl] = 0;
 
-    if (strcmp(low, "setblock") == 0 && n >= 5) {
-        double x, y, z; int rx, ry, rz;
-        if (!coord_num(toks[1], &x, &rx) || !coord_num(toks[2], &y, &ry) || !coord_num(toks[3], &z, &rz)) { ent_warn(es, "setblock 坐标无效"); return; }
-        Entry e; memset(&e, 0, sizeof(e));
-        e.kind = K_BLOCK;
-        parse_block_token(toks[4], e.id, sizeof(e.id), &e.states);
-        e.x = x; e.y = y; e.z = z; e.haspos = 1; e.rel = (rx || ry || rz);
-        char nb[8192]; collect_nbt_text(toks, n, 5, nb, sizeof(nb));
-        if (nb[0]) { char err[200] = {0}; e.nbt = parse_snbt(nb, err, sizeof(err)); }
-        ent_add(es, e);
-    } else if (strcmp(low, "summon") == 0 && n >= 2) {
-        Entry e; memset(&e, 0, sizeof(e));
-        e.kind = K_ENTITY;
-        norm_id(toks[1], e.id, sizeof(e.id));
-        int rest = 2;
-        if (n >= 5) {
-            double x, y, z; int rx, ry, rz;
-            if (coord_num(toks[2], &x, &rx) && coord_num(toks[3], &y, &ry) && coord_num(toks[4], &z, &rz)) {
-                e.x = x; e.y = y; e.z = z; e.haspos = 1; e.rel = (rx || ry || rz); rest = 5;
-            }
-        }
-        char nb[8192]; collect_nbt_text(toks, n, rest, nb, sizeof(nb));
-        e.nbt = nb[0] ? parse_snbt(nb, NULL, 0) : tag_comp();
-        if (!e.nbt || e.nbt->t != T_COMPOUND) e.nbt = tag_comp();
-        comp_del(e.nbt, "identifier");
-        ent_add(es, e);
-    } else if (strcmp(low, "give") == 0 && n >= 2) {
-        Entry e; memset(&e, 0, sizeof(e));
-        e.kind = K_ITEM;
-        norm_id("minecraft:chest", e.id, sizeof(e.id));
-        Tag *item = tag_comp();
-        char iid[160]; norm_id(toks[1], iid, sizeof(iid));
-        comp_set(item, "Name", tag_str(iid));
-        int count = 1;
-        for (int i = 2; i < n; i++) {
-            if (toks[i][0] >= '0' && toks[i][0] <= '9') { count = atoi(toks[i]); continue; }
-            if (toks[i][0] == '{') {
-                Tag *t = parse_snbt(toks[i], NULL, 0);
-                if (t && t->t == T_COMPOUND) {
-                    for (int k = 0; k < t->nkeys; k++) comp_set(item, t->keys[k], t->vals[k]);
-                }
-                break;
-            }
-        }
-        Tag *ct = tag_new(T_BYTE); ct->i = count > 127 ? 127 : (count < 1 ? 1 : count);
-        comp_set(item, "Count", ct);
-        normalize_item(item, 0);
-        if (g_item_drop) {
-            e.kind = K_ENTITY;
-            norm_id("minecraft:item", e.id, sizeof(e.id));
-            Tag *wrap = tag_comp(); comp_set(wrap, "Item", item);
-            e.nbt = wrap;
-        } else {
-            Tag *items = tag_list(); list_add(items, item);
-            Tag *box = tag_comp(); comp_set(box, "Items", items);
-            e.nbt = box;
-        }
-        snprintf(e.extra, sizeof(e.extra), "%s", iid);
-        ent_add(es, e);
-    } else if (strcmp(low, "fill") == 0 && n >= 8) {
-        double a[3], b[3]; int rel = 0;
-        for (int i = 0; i < 3; i++) {
-            int r; if (!coord_num(toks[1 + i], &a[i], &r)) { ent_warn(es, "fill 坐标无效"); return; } rel |= r;
-            if (!coord_num(toks[4 + i], &b[i], &r)) { ent_warn(es, "fill 坐标无效"); return; } rel |= r;
-        }
-        char id[160]; Tag *states = NULL;
-        parse_block_token(toks[7], id, sizeof(id), &states);
-        long x0 = (long)fmin(a[0], b[0]), x1 = (long)fmax(a[0], b[0]);
-        long y0 = (long)fmin(a[1], b[1]), y1 = (long)fmax(a[1], b[1]);
-        long z0 = (long)fmin(a[2], b[2]), z1 = (long)fmax(a[2], b[2]);
-        if ((x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096) { ent_warn(es, "fill 区域过大，已跳过"); return; }
-        for (long x = x0; x <= x1; x++) for (long y = y0; y <= y1; y++) for (long z = z0; z <= z1; z++) {
-            Entry e; memset(&e, 0, sizeof(e));
-            e.kind = K_BLOCK; snprintf(e.id, sizeof(e.id), "%s", id);
-            e.states = states; e.x = (double)x; e.y = (double)y; e.z = (double)z;
-            e.haspos = 1; e.rel = rel;
-            ent_add(es, e);
-        }
+    if (strcmp(low, "setblock") == 0 || strcmp(low, "summon") == 0 ||
+        strcmp(low, "give") == 0 || strcmp(low, "fill") == 0) {
+        /* 斜杠指令一律不识别：指令在游戏里一条就执行了，转成结构文件没有意义
+           （以前 /give 会变一台箱子，纯属误导）。用户明确要求：直接拒绝。 */
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "这不是 NBT 文本：/%.20s 是游戏指令，在游戏里直接敲就行，不需要转成结构文件", low);
+        ent_warn(es, msg);
     } else {
         int has_brace = strchr(line, '{') != NULL;
+        if (line[0] == '#') has_brace = -1;   /* # 注释行，静默跳过 */
         int has_colon = strchr(line, ':') != NULL || strstr(line, "：") != NULL;
         size_t ll2 = strlen(line);
         int bracket_label = (ll2 > 1 && line[0] == '[' && line[ll2 - 1] == ']');
+        if (has_brace == -1) { /* 注释行，忽略 */ }
         if (!has_brace && (has_colon || bracket_label)) { /* 标签行，忽略 */ }
         else {
             char msg[128];
@@ -1004,7 +1065,219 @@ static void parse_line_cmd(const char *line, Entries *es) {
 }
 
 /* 主解析入口 */
+
+/* ---------------- 网易 JSON 物品文本 ----------------
+   {"count":64,"newItemName":"minecraft:moving_block","newAuxValue":0,
+    "userData":{"movingEntity":{"Occupants":[{"ActorIdentifier":{"__type__":8,"__value__":"..."}}]}}}
+   里面的每个值都被 {"__type__":NBT类型码,"__value__":值} 包了一层，这里解包成普通 NBT 复合。 */
+typedef struct { const char *s; size_t i, n; } J;
+
+static void j_ws(J *j) {
+    while (j->i < j->n) {
+        char c = j->s[j->i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { j->i++; continue; }
+        break;
+    }
+}
+static void j_put_utf8(Buf *b, unsigned cp) {
+    if (cp < 0x80) b_u8(b, (int)cp);
+    else if (cp < 0x800) { b_u8(b, (int)(0xC0 | (cp >> 6))); b_u8(b, (int)(0x80 | (cp & 0x3F))); }
+    else if (cp < 0x10000) { b_u8(b, (int)(0xE0 | (cp >> 12))); b_u8(b, (int)(0x80 | ((cp >> 6) & 0x3F))); b_u8(b, (int)(0x80 | (cp & 0x3F))); }
+    else { b_u8(b, (int)(0xF0 | (cp >> 18))); b_u8(b, (int)(0x80 | ((cp >> 12) & 0x3F))); b_u8(b, (int)(0x80 | ((cp >> 6) & 0x3F))); b_u8(b, (int)(0x80 | (cp & 0x3F))); }
+}
+static unsigned j_hex4(const char *p) {
+    unsigned v = 0;
+    for (int k = 0; k < 4; k++) {
+        char h = p[k]; v <<= 4;
+        if (h >= '0' && h <= '9') v |= (unsigned)(h - '0');
+        else if (h >= 'a' && h <= 'f') v |= (unsigned)(h - 'a' + 10);
+        else if (h >= 'A' && h <= 'F') v |= (unsigned)(h - 'A' + 10);
+    }
+    return v;
+}
+static char *j_string(J *j) {
+    Buf b = {0};
+    j->i++;
+    while (j->i < j->n) {
+        char c = j->s[j->i];
+        if (c == '"') { j->i++; break; }
+        if (c == '\\') {
+            j->i++;
+            if (j->i >= j->n) break;
+            char e = j->s[j->i++];
+            if (e == 'n') b_u8(&b, '\n');
+            else if (e == 't') b_u8(&b, '\t');
+            else if (e == 'r') b_u8(&b, '\r');
+            else if (e == 'b') b_u8(&b, '\b');
+            else if (e == 'f') b_u8(&b, '\f');
+            else if (e == 'u' && j->i + 4 <= j->n) {
+                unsigned cp = j_hex4(j->s + j->i); j->i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && j->i + 6 <= j->n && j->s[j->i] == '\\' && j->s[j->i + 1] == 'u') {
+                    unsigned lo = j_hex4(j->s + j->i + 2);
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u); j->i += 6; }
+                }
+                j_put_utf8(&b, cp);
+            } else b_u8(&b, e);
+            continue;
+        }
+        b_u8(&b, c);
+        j->i++;
+    }
+    b_u8(&b, 0);
+    return (char *)b.p;
+}
+static Tag *j_value(J *j);
+static Tag *j_unwrap(Tag *t) {
+    if (!t || t->t != T_COMPOUND) return t;
+    Tag *ty = comp_get(t, "__type__");
+    Tag *va = comp_get(t, "__value__");
+    if (!ty || !va) return t;
+    int code = (int)ty->i;
+    double dv = va->t == T_STRING ? atof(va->s) : (va->t == T_DOUBLE || va->t == T_FLOAT ? va->d : (double)va->i);
+    long long iv = va->t == T_STRING ? atoll(va->s) : (long long)(va->i ? va->i : dv);
+    Tag *o = NULL;
+    switch (code) {
+        case 1: o = tag_new(T_BYTE);  o->i = iv; break;
+        case 2: o = tag_new(T_SHORT); o->i = iv; break;
+        case 3: o = tag_new(T_INT);   o->i = iv; break;
+        case 4: o = tag_new(T_LONG);  o->i = iv; break;
+        case 5: o = tag_new(T_FLOAT); o->d = dv; break;
+        case 6: o = tag_new(T_DOUBLE); o->d = dv; break;
+        case 8: o = tag_str(va->t == T_STRING ? va->s : ""); break;
+        case 9: o = va->t == T_LIST ? va : tag_list(); break;
+        case 10: o = va->t == T_COMPOUND ? va : tag_comp(); break;
+        default:
+            if (va->t == T_STRING) o = tag_str(va->s);
+            else if (va->t == T_COMPOUND || va->t == T_LIST) o = va;
+            else { o = tag_new(T_INT); o->i = iv; }
+            break;
+    }
+    return o ? o : t;
+}
+static Tag *j_value(J *j) {
+    j_ws(j);
+    if (j->i >= j->n) return tag_str("");
+    char c = j->s[j->i];
+    if (c == '{') {
+        j->i++;
+        Tag *cp = tag_comp();
+        for (;;) {
+            j_ws(j);
+            if (j->i >= j->n) break;
+            if (j->s[j->i] == '}') { j->i++; break; }
+            if (j->s[j->i] != '"') { j->i++; continue; }
+            char *k = j_string(j);
+            j_ws(j);
+            if (j->i < j->n && j->s[j->i] == ':') j->i++;
+            Tag *v = j_value(j);
+            comp_set(cp, k, v);
+            free(k);
+            j_ws(j);
+            if (j->i < j->n && j->s[j->i] == ',') { j->i++; continue; }
+            if (j->i < j->n && j->s[j->i] == '}') { j->i++; break; }
+            if (j->i >= j->n) break;
+        }
+        return j_unwrap(cp);
+    }
+    if (c == '[') {
+        j->i++;
+        Tag *l = tag_list();
+        for (;;) {
+            j_ws(j);
+            if (j->i >= j->n) break;
+            if (j->s[j->i] == ']') { j->i++; break; }
+            list_add(l, j_value(j));
+            j_ws(j);
+            if (j->i < j->n && j->s[j->i] == ',') { j->i++; continue; }
+            if (j->i < j->n && j->s[j->i] == ']') { j->i++; break; }
+            if (j->i >= j->n) break;
+        }
+        return l;
+    }
+    if (c == '"') return tag_str(j_string(j));
+    if (!strncmp(j->s + j->i, "true", 4)) { j->i += 4; return tag_byte(1); }
+    if (!strncmp(j->s + j->i, "false", 5)) { j->i += 5; return tag_byte(0); }
+    if (!strncmp(j->s + j->i, "null", 4)) { j->i += 4; return tag_str(""); }
+    size_t st = j->i; int dots = 0;
+    while (j->i < j->n) {
+        char ch = j->s[j->i];
+        if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == 'e' || ch == 'E') { j->i++; continue; }
+        if (ch == '.') { dots = 1; j->i++; continue; }
+        break;
+    }
+    if (j->i == st) { j->i++; return tag_str(""); }
+    char tmp[64]; size_t len = j->i - st; if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+    memcpy(tmp, j->s + st, len); tmp[len] = 0;
+    if (dots) { Tag *t = tag_new(T_DOUBLE); t->d = atof(tmp); return t; }
+    return tag_int((int32_t)atoll(tmp));
+}
+/* 网易物品 JSON -> 标准物品复合 {Name,Count,Damage,tag:{userData}} */
+static Tag *parse_wy_json(const char *text) {
+    const char *nm = strstr(text, "\"newItemName\"");
+    if (!nm) return NULL;
+    const char *b = nm;
+    while (b > text && *b != '{') b--;
+    J j; j.s = b; j.i = 0; j.n = strlen(b);
+    Tag *root = j_value(&j);
+    if (!root || root->t != T_COMPOUND) return NULL;
+    Tag *name = comp_get(root, "newItemName");
+    if (!name || name->t != T_STRING || !name->s[0]) return NULL;
+    Tag *it = tag_comp();
+    comp_set(it, "Name", tag_str(name->s));
+    Tag *cnt = comp_get(root, "count");
+    int c = cnt ? (int)cnt->i : 1;
+    if (c < 1) c = 1;
+    comp_set(it, "Count", tag_byte(c));
+    Tag *aux = comp_get(root, "newAuxValue");
+    if (aux) { Tag *d = tag_new(T_SHORT); d->i = aux->i; comp_set(it, "Damage", d); }
+    Tag *ud = comp_get(root, "userData");
+    if (ud && ud->t == T_COMPOUND && ud->nkeys) comp_set(it, "tag", ud);
+    return it;
+}
+
+/* 网易物品 JSON 文本可能是“多个对象首尾相连/包在数组里”，逐个都转成条目，
+   与国际文本一样支持多条目；只有一个对象时行为与旧版完全一致 */
+static int parse_wy_json_multi(const char *text, Entries *es) {
+    int got = 0;
+    size_t pos = 0, n = strlen(text);
+    while (pos < n) {
+        const char *hit = strstr(text + pos, "\"newItemName\"");
+        if (!hit) break;
+        const char *b = hit;
+        while (b > text && *b != '{') b--;
+        if (*b != '{') break;
+        J j; j.s = b; j.i = 0; j.n = strlen(b);
+        Tag *root = j_value(&j);
+        size_t used = j.i;
+        if (root && root->t == T_COMPOUND) {
+            Tag *name = comp_get(root, "newItemName");
+            if (name && name->t == T_STRING && name->s[0]) {
+                Tag *it = tag_comp();
+                comp_set(it, "Name", tag_str(name->s));
+                Tag *cnt = comp_get(root, "count");
+                int c = cnt ? (int)cnt->i : 1;
+                if (c < 1) c = 1;
+                comp_set(it, "Count", tag_byte(c));
+                Tag *aux = comp_get(root, "newAuxValue");
+                if (aux) { Tag *d = tag_new(T_SHORT); d->i = aux->i; comp_set(it, "Damage", d); }
+                Tag *ud = comp_get(root, "userData");
+                if (ud && ud->t == T_COMPOUND && ud->nkeys) comp_set(it, "tag", ud);
+                snbt_to_entry(it, es);
+                got++;
+            }
+        }
+        size_t adv = (size_t)(used ? used : 1);
+        pos = (size_t)(b - text) + adv;
+    }
+    return got;
+}
+
 static void parse_text(const char *text, Entries *es) {
+    if (strstr(text, "\"newItemName\"")) {      /* 网易物品 JSON 文本 */
+        if (parse_wy_json_multi(text, es) > 0) return;
+        Tag *wj = parse_wy_json(text);
+        if (wj) { snbt_to_entry(wj, es); return; }
+    }
     size_t i = 0, n = strlen(text);
     while (i < n) {
         char c = text[i];
@@ -1051,9 +1324,17 @@ static void parse_text(const char *text, Entries *es) {
             free(blk);
             continue;
         }
-        /* 一行 */
-        size_t st = i;
-        while (i < n && text[i] != '\n') i++;
+        /* 一行：括号没闭合就继续往下吃，跨行的 NBT 也整段算一条（编辑器导出的文本就是跨行的） */
+        size_t st = i; int dep2 = 0; char q2 = 0;
+        while (i < n) {
+            char ch = text[i];
+            if (q2) { if (ch == '\\') { i += 2; continue; } if (ch == q2) q2 = 0; i++; continue; }
+            if (ch == '"' || ch == '\'') { q2 = ch; i++; continue; }
+            if (ch == '{' || ch == '[') { dep2++; i++; continue; }
+            if (ch == '}' || ch == ']') { if (dep2) dep2--; i++; continue; }
+            if (ch == '\n' && dep2 == 0) break;
+            i++;
+        }
         char *line = strdup_range(text + st, i - st);
         /* 去首尾空白 */
         char *L = line;
@@ -1065,11 +1346,48 @@ static void parse_text(const char *text, Entries *es) {
                 /* @block id x y z {nbt} / @entity id x y z {nbt} */
                 char *toks[256];
                 int tn = tok_split(L + 1, toks, 256);
-                if (tn >= 2) {
+                if (tn >= 2 && strcmp(toks[0], "item") == 0) {
+                    /* @item id [x y z] {物品NBT}：以前被当成方块摆（钻石摆不出来，等于丢掉），
+                       现在按真物品走 snbt_to_entry——空壳装箱、装了东西的潜影盒照样摆方块 */
+                    char bid[160]; Tag *bst = NULL;
+                    parse_block_token(toks[1], bid, sizeof(bid), &bst);
+                    char full[160]; norm_id(bid, full, sizeof(full));
+                    Tag *it = tag_comp();
+                    comp_set(it, "Name", tag_str(full));
+                    int k2 = 2; double vv[3]; int rel2 = 0, got2 = 0;
+                    while (k2 < tn && got2 < 3) {
+                        double d; int r;
+                        if (!coord_num(toks[k2], &d, &r)) break;
+                        vv[got2++] = d; rel2 |= r; k2++;
+                    }
+                    char *nb2 = collect_nbt_text(toks, tn, k2);
+                    if (nb2 && nb2[0]) {
+                        Tag *t2 = parse_snbt(nb2, NULL, 0);
+                        if (t2 && t2->t == T_COMPOUND)
+                            for (int i2 = 0; i2 < t2->nkeys; i2++) comp_set(it, t2->keys[i2], t2->vals[i2]);
+                        if (t2) {   /* 只放外壳，子节点已搬进 it */
+                            for (int i2 = 0; i2 < t2->nkeys; i2++) free(t2->keys[i2]);
+                            free(t2->keys); free(t2->vals); free(t2);
+                        }
+                    }
+                    free(nb2);
+                    normalize_item(it, 0);
+                    int before = es->n;
+                    snbt_to_entry(it, es);
+                    if (got2 == 3 && es->n > before) {
+                        Entry *le = &es->e[es->n - 1];
+                        le->x = vv[0]; le->y = vv[1]; le->z = vv[2]; le->haspos = 1; le->rel = rel2;
+                    }
+                } else if (tn >= 2) {
                     Entry e; memset(&e, 0, sizeof(e));
                     int isent = (strcmp(toks[0], "entity") == 0);
                     e.kind = isent ? K_ENTITY : K_BLOCK;
-                    norm_id(toks[1], e.id, sizeof(e.id));
+                    {
+                        char bid[160]; Tag *bst = NULL;
+                        parse_block_token(toks[1], bid, sizeof(bid), &bst);
+                        norm_id(bid, e.id, sizeof(e.id));
+                        e.states = bst;
+                    }
                     int k = 2;
                     double v[3]; int rel = 0, got = 0;
                     while (k < tn && got < 3) {
@@ -1078,8 +1396,9 @@ static void parse_text(const char *text, Entries *es) {
                         v[got++] = d; rel |= r; k++;
                     }
                     if (got == 3) { e.x = v[0]; e.y = v[1]; e.z = v[2]; e.haspos = 1; e.rel = rel; }
-                    char nb[8192]; collect_nbt_text(toks, tn, k, nb, sizeof(nb));
-                    if (nb[0]) e.nbt = parse_snbt(nb, NULL, 0);
+                    char *nb = collect_nbt_text(toks, tn, k);
+                    if (nb && nb[0]) e.nbt = parse_snbt(nb, NULL, 0);
+                    free(nb);
                     if (isent) { if (!e.nbt) e.nbt = tag_comp(); comp_del(e.nbt, "identifier"); }
                     ent_add(es, e);
                 }
@@ -1098,6 +1417,7 @@ typedef struct {
     char name[160];
     Tag *states;
     Tag *nbt;
+    int version;   /* 0 = 没带，用默认版本号；从结构文件读回来的原样保留 */
 } Block;
 
 typedef struct {
@@ -1106,20 +1426,134 @@ typedef struct {
     Tag *nbt;
 } Ent;
 
-typedef struct { Block *b; int nb, cb; Ent *e; int ne, ce; int fsx, fsy, fsz; int pad_up; } Struct;
+typedef struct { Block *b; int nb, cb; Ent *e; int ne, ce; int fsx, fsy, fsz; int pad_up; int *ht; int htcap; int airVersion; } Struct;
 
+/* 同一格写了两次时后来者覆盖前者（和游戏里按顺序执行指令一致），
+   并且复用原来的位置，不留下没人引用的调色板条目 */
+static unsigned st_hash(int x, int y, int z) {
+    unsigned h = (unsigned)(x * 73856093) ^ (unsigned)(y * 19349663) ^ (unsigned)(z * 83492791);
+    return h * 2654435761u;
+}
+static void st_rehash(Struct *s) {
+    int cap = 64;
+    while (cap < (s->nb + 1) * 4) cap <<= 1;
+    int *ht = (int *)calloc((size_t)cap, sizeof(int));
+    for (int i = 0; i < cap; i++) ht[i] = -1;
+    for (int i = 0; i < s->nb; i++) {
+        unsigned h = st_hash(s->b[i].x, s->b[i].y, s->b[i].z) & (unsigned)(cap - 1);
+        while (ht[h] != -1) h = (h + 1) & (unsigned)(cap - 1);
+        ht[h] = i;
+    }
+    free(s->ht);
+    s->ht = ht; s->htcap = cap;
+}
+static int st_find(Struct *s, int x, int y, int z) {
+    if (!s->ht) st_rehash(s);
+    unsigned h = st_hash(x, y, z) & (unsigned)(s->htcap - 1);
+    while (s->ht[h] != -1) {
+        Block *b = &s->b[s->ht[h]];
+        if (b->x == x && b->y == y && b->z == z) return s->ht[h];
+        h = (h + 1) & (unsigned)(s->htcap - 1);
+    }
+    return -1;
+}
 static void st_block(Struct *s, int x, int y, int z, const char *name, Tag *states, Tag *nbt) {
+    int at = st_find(s, x, y, z);
+    if (at >= 0) {
+        Block *b = &s->b[at];
+        snprintf(b->name, sizeof(b->name), "%s", name);
+        b->states = states; b->nbt = nbt;
+        b->version = 0;          /* 换成了别的方块，旧版本号不能留 */
+        return;
+    }
     if (s->nb >= s->cb) { s->cb = s->cb ? s->cb * 2 : 32; s->b = (Block *)realloc(s->b, sizeof(Block) * s->cb); }
-    Block *b = &s->b[s->nb++];
+    int idx = s->nb++;
+    Block *b = &s->b[idx];
+    memset(b, 0, sizeof(Block));   /* realloc 出来的新格子是野内存，version 不清零会被当成真实版本号写进 palette */
     b->x = x; b->y = y; b->z = z;
     snprintf(b->name, sizeof(b->name), "%s", name);
     b->states = states; b->nbt = nbt;
+    if (!s->ht || (s->nb + 1) * 2 > s->htcap) { st_rehash(s); return; }
+    unsigned h = st_hash(x, y, z) & (unsigned)(s->htcap - 1);
+    while (s->ht[h] != -1) h = (h + 1) & (unsigned)(s->htcap - 1);
+    s->ht[h] = idx;
 }
 static void st_ent(Struct *s, const char *id, double x, double y, double z, Tag *nbt) {
     if (s->ne >= s->ce) { s->ce = s->ce ? s->ce * 2 : 16; s->e = (Ent *)realloc(s->e, sizeof(Ent) * s->ce); }
     Ent *e = &s->e[s->ne++];
     snprintf(e->id, sizeof(e->id), "%s", id);
     e->x = x; e->y = y; e->z = z; e->nbt = nbt;
+}
+
+/* ---- 盒子物品里裹着的实体（tag.movingEntity.Occupants）展开成真正的结构实体 ----
+   网易那类「制裁盒子」是把成百上千个命令方块矿车塞在一个箱子的 Occupants 里，
+   只摆箱子的话游戏放出来什么都不会发生，必须把 Occupants 里的每条都写成实体。 */
+static Tag **g_occOwn; static int g_occN, g_occC;
+static int g_occ_seq = 0;   /* 每次 build_struct 从 0 开始，同一文本每次生成字节完全一致 */
+static void occ_own_add(Tag *t) {
+    if (g_occN >= g_occC) { g_occC = g_occC ? g_occC * 2 : 64; g_occOwn = (Tag **)realloc(g_occOwn, sizeof(Tag *) * g_occC); }
+    g_occOwn[g_occN++] = t;
+}
+static void occ_own_free(void) {
+    for (int i = 0; i < g_occN; i++) tag_free(g_occOwn[i]);
+    g_occN = 0;
+}
+static int emit_occupants_comp(Struct *st, Tag *holder, int x, int y, int z) {
+    if (!holder || holder->t != T_COMPOUND) return 0;
+    Tag *me = comp_get(holder, "movingEntity");
+    if (!me || me->t != T_COMPOUND) return 0;
+    Tag *occ = comp_get(me, "Occupants");
+    if (!occ || occ->t != T_LIST) return 0;
+    int added = 0;
+    for (int i = 0; i < occ->nitems; i++) {
+        Tag *o = occ->items[i];
+        if (!o || o->t != T_COMPOUND) continue;
+        Tag *ai = comp_get(o, "ActorIdentifier");
+        Tag *sd = comp_get(o, "SaveData");
+        char id[160]; id[0] = 0;
+        if (ai && ai->t == T_STRING && ai->s[0]) {
+            char tmp[240]; snprintf(tmp, sizeof(tmp), "%s", ai->s);
+            char *lt = strchr(tmp, '<'); if (lt) *lt = 0;
+            norm_id(tmp, id, sizeof(id));
+        }
+        if (!id[0] && sd && sd->t == T_COMPOUND) {
+            Tag *di = comp_get(sd, "identifier");
+            if (di && di->t == T_STRING) norm_id(di->s, id, sizeof(id));
+        }
+        if (!id[0] || !strcmp(id, "minecraft:player")) continue;
+        Tag *e = (sd && sd->t == T_COMPOUND) ? tag_clone(sd) : tag_comp();
+        if (!comp_get(e, "identifier")) comp_set(e, "identifier", tag_str(id));
+        /* 同一格里几十上百条实体，全压在一个点上会被互相挤开甚至只留得下几个；
+           在方块内部 0.1~0.9 之间错开一点，既不越界又能全部落地 */
+        g_occ_seq++;
+        double px = (double)x + 0.1 + 0.8 * (double)((g_occ_seq * 37) % 100) / 100.0;
+        double py = (double)y;
+        double pz = (double)z + 0.1 + 0.8 * (double)((g_occ_seq * 61) % 100) / 100.0;
+        Tag *pl = tag_list();
+        Tag *ax = tag_new(T_FLOAT); ax->d = px; list_add(pl, ax);
+        Tag *ay = tag_new(T_FLOAT); ay->d = py; list_add(pl, ay);
+        Tag *az = tag_new(T_FLOAT); az->d = pz; list_add(pl, az);
+        comp_set(e, "Pos", pl);
+        st_ent(st, id, px, py, pz, e);
+        occ_own_add(e);
+        added++;
+    }
+    return added;
+}
+static int emit_moving_entities(Struct *st, Tag *nbt, int x, int y, int z) {
+    if (!nbt || nbt->t != T_COMPOUND) return 0;
+    int added = emit_occupants_comp(st, nbt, x, y, z);
+    /* 实体常常是裹在箱子物品里带进来的（Items 里某个 moving_block 的 tag.movingEntity） */
+    Tag *items = comp_get(nbt, "Items");
+    if (items && items->t == T_LIST) {
+        for (int i = 0; i < items->nitems; i++) {
+            Tag *it = items->items[i];
+            if (!it || it->t != T_COMPOUND) continue;
+            Tag *tg = comp_get(it, "tag");
+            if (tg) added += emit_occupants_comp(st, tg, x, y, z);
+        }
+    }
+    return added;
 }
 
 typedef struct { int x, y, z; } I3;
@@ -1131,22 +1565,25 @@ static int i3_in(I3 *a, int n, int x, int y, int z) {
 
 static void build_struct(Entries *es, Struct *st, int spacing, int cols) {
     int n = es->n;
+    g_occ_seq = 0;
     I3 *used = (I3 *)calloc((size_t)n * 2 + 8, sizeof(I3));
     int nu = 0;
     for (int i = 0; i < n; i++) {
         Entry *e = &es->e[i];
-        if (!e->haspos || e->rel) continue;
+        /* 写了坐标的（含 ~ 这种相对写法，都按同一出发点算）一律按坐标摆，不参与自动排列 */
+        if (!e->haspos) continue;
         used[nu].x = (int)floor(e->x); used[nu].y = (int)floor(e->y); used[nu].z = (int)floor(e->z); nu++;
     }
     int autoIdx = 0;
     for (int i = 0; i < n; i++) {
         Entry *e = &es->e[i];
-        int abs = e->haspos && !e->rel;
+        int abs = e->haspos;
         int x, y, z;
         double fx, fy, fz;
         if (abs) {
             x = (int)floor(e->x); y = (int)floor(e->y); z = (int)floor(e->z);
-            fx = e->x; fy = e->y; fz = e->z;
+            /* ~ ~ ~ 召唤出来的实体落在方块中心，和游戏一致 */
+            fx = e->rel ? e->x + 0.5 : e->x; fy = e->y; fz = e->rel ? e->z + 0.5 : e->z;
         } else {
             for (;;) {
                 int cx = (autoIdx % cols) * (1 + spacing);
@@ -1158,7 +1595,11 @@ static void build_struct(Entries *es, Struct *st, int spacing, int cols) {
         }
         if (nu < n * 2 + 8) { used[nu].x = x; used[nu].y = 0; used[nu].z = z; nu++; }
         if (e->kind == K_ENTITY) st_ent(st, e->id, fx, fy, fz, e->nbt);
-        else st_block(st, x, y, z, e->id, e->states, e->nbt);
+        else {
+            st_block(st, x, y, z, e->id, e->states, e->nbt);
+            /* 盒子里装着的东西只保留为方块数据，不再额外铺一堆矿车
+               （用户要求：生成的就是文本里那件东西本身，一个方块） */
+        }
     }
     free(used);
 }
@@ -1241,6 +1682,13 @@ static int build_struct_from_nbt(Tag *root, Struct *st) {
     Tag *bpal = palDef ? comp_get(palDef, "block_palette") : NULL;
     if (!bpal || bpal->t != T_LIST) return 0;
     int npal = bpal->nitems;
+    /* 原文件 palette 里 air 的 version 原样带走，别用当前常量覆盖 */
+    for (int ai = 0; ai < npal; ai++) {
+        Tag *ape = bpal->items[ai];
+        if (!ape || ape->t != T_COMPOUND) continue;
+        Tag *anm = comp_get(ape, "name"), *avr = comp_get(ape, "version");
+        if (anm && anm->t == T_STRING && !strcmp(anm->s, "minecraft:air") && avr && avr->t == T_INT) { st->airVersion = (int)avr->i; break; }
+    }
 
     long total = (long)sx * sy * szz;
     int *bidx = (int *)malloc(sizeof(int) * (size_t)total);
@@ -1258,7 +1706,12 @@ static int build_struct_from_nbt(Tag *root, Struct *st) {
         long rem = p % ((long)sy * szz);
         int y = (int)(rem / szz), z = (int)(rem % szz);
         Tag *states = comp_get(pe, "states");
-        st_block(st, x, y, z, nm->s, states ? tag_clone(states) : tag_comp(), NULL);
+        char nid[160];
+        if (!strchr(nm->s, ':')) snprintf(nid, sizeof(nid), "minecraft:%s", nm->s);
+        else snprintf(nid, sizeof(nid), "%s", nm->s);
+        st_block(st, x, y, z, nid, states ? tag_clone(states) : tag_comp(), NULL);
+        Tag *ver = comp_get(pe, "version");
+        if (ver && ver->t == T_INT) st->b[st->nb - 1].version = (int)ver->i;
         bidx[p] = st->nb - 1;
     }
 
@@ -1404,6 +1857,7 @@ static int cmp_block_sig(Block *a, Block *b) {
     return 1;
 }
 
+static char g_size_err[200];
 static Tag *build_structure_nbt(Struct *st, int fill_air) {
     int x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0, first = 1;
     for (int i = 0; i < st->nb; i++) {
@@ -1422,6 +1876,7 @@ static Tag *build_structure_nbt(Struct *st, int fill_air) {
         if (z < z0) z0 = z; if (z > z1) z1 = z;
     }
     int sx = x1 - x0 + 1, sy = y1 - y0 + 1, sz = z1 - z0 + 1;
+    int fixed = 0;
     /* 从结构文件 1:1 还原时保留原始尺寸（否则四周的空气层会被裁掉，内容整体位移） */
     if (st->fsx > 0 && st->fsy > 0 && st->fsz > 0) {
         int ok = 1;
@@ -1429,13 +1884,15 @@ static Tag *build_structure_nbt(Struct *st, int fill_air) {
             Block *b = &st->b[i];
             if (b->x < 0 || b->y < 0 || b->z < 0 || b->x >= st->fsx || b->y >= st->fsy || b->z >= st->fsz) { ok = 0; break; }
         }
-        if (ok) { x0 = 0; y0 = 0; z0 = 0; sx = st->fsx; sy = st->fsy; sz = st->fsz; }
+        if (ok) { x0 = 0; y0 = 0; z0 = 0; sx = st->fsx; sy = st->fsy; sz = st->fsz; fixed = 1; }
     }
     if (sx < 1) sx = 1; if (sy < 1) sy = 1; if (sz < 1) sz = 1;
-    /* 在游戏里用结构方块加载时，内容会比结构方块低一格；这里先在底下垫一层空气，
-       让内容正好长在结构方块所在那一层（结构方块被覆盖没关系） */
-    if (st->pad_up && sy < 256) { y0 -= 1; sy += 1; }
     size_t total = (size_t)sx * sy * sz;
+    /* 体积保护：和网页端同一个上限，超了直接报错，别把内存吃光（以前这里会 OOM 被系统杀掉） */
+    if (total > 4194304) {
+        snprintf(g_size_err, sizeof(g_size_err), "结构过大（%d×%d×%d），请减少条目或间距", sx, sy, sz);
+        return NULL;
+    }
 
     /* 关键修复：导出前把每个方块的状态补全（缺状态 = 游戏里变空气） */
     for (int i = 0; i < st->nb; i++)
@@ -1446,6 +1903,7 @@ static Tag *build_structure_nbt(Struct *st, int fill_air) {
     int npal = 0;
     int *idx = (int *)malloc(sizeof(int) * (st->nb + 1));
     for (int i = 0; i < st->nb; i++) {
+        if (!strcmp(st->b[i].name, "minecraft:air")) { idx[i] = 0; continue; }   /* 空气直接写 0，不进调色板 */
         int found = -1;
         for (int j = 0; j < npal; j++) if (cmp_block_sig(&st->b[i], pal[j])) { found = j; break; }
         if (found < 0) { pal[npal] = &st->b[i]; found = npal++; }
@@ -1459,8 +1917,9 @@ static Tag *build_structure_nbt(Struct *st, int fill_air) {
         Block *b = &st->b[i];
         size_t p = (size_t)(b->x - x0) * (size_t)sy * sz + (size_t)(b->y - y0) * sz + (size_t)(b->z - z0);
         layer0[p] = idx[i];
-        if (b->nbt) {
-            Tag *nbt = tag_clone(b->nbt);   /* 克隆，别把条目里的标签搬进 root 被一起释放 */
+        int isShulkerBox = strstr(b->name, "shulker_box") != NULL;
+        if (b->nbt || isShulkerBox) {
+            Tag *nbt = b->nbt ? tag_clone(b->nbt) : tag_comp();   /* 克隆，别把条目里的标签搬进 root 被一起释放 */
             /* 原本就有正确 id 的方块实体（从结构文件还原的）不要覆盖 */
             Tag *idExisting = comp_get(nbt, "id");
             if (!idExisting || idExisting->t != T_STRING || !idExisting->s[0])
@@ -1471,6 +1930,8 @@ static Tag *build_structure_nbt(Struct *st, int fill_air) {
             comp_set(nbt, "z", tag_int(b->z - z0));
             if (!comp_get(nbt, "isMovable")) comp_set(nbt, "isMovable", tag_byte(1));
             if (!comp_get(nbt, "Findable")) comp_set(nbt, "Findable", tag_byte(0));
+            /* 潜影盒朝向存在方块实体的 facing 里（Byte）：0=下 1=上。不写就是 0（倒扣），必须写 1。 */
+            if (isShulkerBox && !comp_get(nbt, "facing")) comp_set(nbt, "facing", tag_byte(1));
             Tag *wrap = tag_comp();
             comp_set(wrap, "block_entity_data", nbt);
             char key[32]; snprintf(key, sizeof(key), "%zu", p);
@@ -1483,13 +1944,15 @@ static Tag *build_structure_nbt(Struct *st, int fill_air) {
     Tag *airEntry = tag_comp();
     comp_set(airEntry, "name", tag_str("minecraft:air"));
     comp_set(airEntry, "states", airStates);
-    comp_set(airEntry, "version", tag_int(BLOCK_VERSION));
+    comp_set(airEntry, "version", tag_int(st->airVersion ? st->airVersion : BLOCK_VERSION));
     list_add(paletteList, airEntry);
     for (int i = 0; i < npal; i++) {
         Tag *pe = tag_comp();
         comp_set(pe, "name", tag_str(pal[i]->name));
         comp_set(pe, "states", pal[i]->states ? tag_clone(pal[i]->states) : tag_comp());
-        comp_set(pe, "version", tag_int(BLOCK_VERSION));
+        comp_set(pe, "version", tag_int(pal[i]->version ? pal[i]->version
+                                           : (g_block_netease && strcmp(pal[i]->name, "minecraft:white_shulker_box") == 0
+                                              ? WHITE_SHULKER_VERSION : BLOCK_VERSION)));
         list_add(paletteList, pe);
     }
 
@@ -1605,14 +2068,17 @@ static void zip_build(ZFile *f, int n, Buf *out) {
 }
 
 /* ---------------- NBT 读取（小端，Bedrock 结构文件） ---------------- */
-typedef struct { const unsigned char *p; size_t n, i; int err; } Rd;
+typedef struct { const unsigned char *p; size_t n, i; int err; int be; } Rd;
 
 static int rd_need(Rd *r, size_t k) { if (r->i + k > r->n) { r->err = 1; return 0; } return 1; }
 static int rd_u8(Rd *r) { if (!rd_need(r, 1)) return 0; return r->p[r->i++]; }
 static int64_t rd_be(Rd *r, int bytes) {
     if (!rd_need(r, (size_t)bytes)) return 0;
     uint64_t v = 0;
-    for (int i = 0; i < bytes; i++) v |= ((uint64_t)r->p[r->i + i]) << (8 * i);
+    for (int i = 0; i < bytes; i++) {
+        int sh = r->be ? (bytes - 1 - i) * 8 : i * 8;   /* 基岩小端；Java/网易那边是大端，两种都认 */
+        v |= ((uint64_t)r->p[r->i + i]) << sh;
+    }
     r->i += bytes;
     if (bytes < 8) {
         uint64_t sign = 1ULL << (bytes * 8 - 1);
@@ -1697,17 +2163,53 @@ static Tag *rd_payload(Rd *r, int type, int depth) {
     return t;
 }
 
-/* 读取整个 .mcstructure（根为命名复合标签）；成功返回 Tag，失败返回 NULL */
-static Tag *read_structure_file(const unsigned char *buf, size_t len, char **root_name) {
+/* 读取失败时给用户看的原因（UTF-8） */
+static char g_rd_err[240] = {0};
+
+static Tag *rd_struct_once(const unsigned char *buf, size_t len, int be, int skipName, char **root_name) {
     Rd r;
-    r.p = buf; r.n = len; r.i = 0; r.err = 0;
+    r.p = buf; r.n = len; r.i = 0; r.err = 0; r.be = be;
     int type = rd_u8(&r);
     if (type != T_COMPOUND) return NULL;
-    char *nm = rd_str(&r);
+    char *nm = skipName ? strdup("") : rd_str(&r);
+    if (r.err) { free(nm); return NULL; }
     Tag *t = rd_payload(&r, T_COMPOUND, 0);
-    if (r.err) return NULL;
+    if (r.err || !t || (t->t != T_COMPOUND) || t->nkeys == 0) { tag_free(t); free(nm); return NULL; }
     if (root_name) *root_name = nm; else free(nm);
     return t;
+}
+
+/* 读取整个 .mcstructure（根为命名复合标签）；成功返回 Tag，失败返回 NULL */
+/* 兼容顺序：小端（基岩标准）→ 大端（Java / 部分网易导出）→ 省略了根名的变体 */
+static Tag *read_structure_file(const unsigned char *buf, size_t len, char **root_name) {
+    g_rd_err[0] = 0;
+    if (len >= 2 && buf[0] == 0x1f && buf[1] == 0x8b) {
+        snprintf(g_rd_err, sizeof(g_rd_err),
+                 "这是 gzip 压缩的 NBT（Java 版 .nbt / 网易版常见），基岩版 .mcstructure 是未压缩的；"
+                 "请先用别的工具解压，或者直接把它的 NBT 文本粘进来。");
+        return NULL;
+    }
+    if (len >= 4 && buf[0] == 'P' && buf[1] == 'K' && buf[2] == 3 && buf[3] == 4) {
+        snprintf(g_rd_err, sizeof(g_rd_err), "这是一个 zip 包，不是单个 .mcstructure；先解包再打开里面的结构文件。");
+        return NULL;
+    }
+    for (int be = 0; be < 2; be++) {
+        Tag *t = rd_struct_once(buf, len, be, 0, root_name);
+        if (t) {
+            if (be) snprintf(g_rd_err, sizeof(g_rd_err), "按大端（Java/网易风格）字节序读的");
+            return t;
+        }
+    }
+    for (int be = 0; be < 2; be++) {   /* 有的工具导出时把根标签名省了 */
+        Tag *t = rd_struct_once(buf, len, be, 1, root_name);
+        if (t) {
+            if (!g_rd_err[0]) snprintf(g_rd_err, sizeof(g_rd_err), "文件里省了根标签名，已按无根名读入");
+            return t;
+        }
+    }
+    if (!g_rd_err[0])
+        snprintf(g_rd_err, sizeof(g_rd_err), "NBT 解析失败：不是 .mcstructure，或者字节序/压缩方式不认识。");
+    return NULL;
 }
 
 /* ---------------- NBT -> SNBT 文本 ---------------- */
@@ -1764,29 +2266,31 @@ static void snbt_value(Buf *b, const Tag *v, int indent) {
         case T_STRING: snbt_quoted(b, v->s ? v->s : ""); break;
         case T_LIST: {
             if (v->nitems == 0) { buf_puts(b, "[]"); break; }
-            buf_puts(b, "[\n");
+            int flat = indent < 0;
+            buf_puts(b, flat ? "[" : "[\n");
             for (int i = 0; i < v->nitems; i++) {
-                snbt_indent(b, indent + 1);
-                snbt_value(b, v->items[i], indent + 1);
+                if (!flat) snbt_indent(b, indent + 1);
+                snbt_value(b, v->items[i], flat ? indent : indent + 1);
                 if (i + 1 < v->nitems) buf_puts(b, ",");
-                buf_puts(b, "\n");
+                if (!flat) buf_puts(b, "\n");
             }
-            snbt_indent(b, indent);
+            if (!flat) snbt_indent(b, indent);
             buf_puts(b, "]");
             break;
         }
         case T_COMPOUND: {
             if (v->nkeys == 0) { buf_puts(b, "{}"); break; }
-            buf_puts(b, "{\n");
+            int flat = indent < 0;
+            buf_puts(b, flat ? "{" : "{\n");
             for (int i = 0; i < v->nkeys; i++) {
-                snbt_indent(b, indent + 1);
+                if (!flat) snbt_indent(b, indent + 1);
                 snbt_quoted(b, v->keys[i]);
-                buf_puts(b, ": ");
-                snbt_value(b, v->vals[i], indent + 1);
+                buf_puts(b, flat ? ":" : ": ");
+                snbt_value(b, v->vals[i], flat ? indent : indent + 1);
                 if (i + 1 < v->nkeys) buf_puts(b, ",");
-                buf_puts(b, "\n");
+                if (!flat) buf_puts(b, "\n");
             }
-            snbt_indent(b, indent);
+            if (!flat) snbt_indent(b, indent);
             buf_puts(b, "}");
             break;
         }
@@ -1813,6 +2317,60 @@ static void snbt_value(Buf *b, const Tag *v, int indent) {
 }
 
 /* 结构 NBT -> SNBT 文本 */
+
+/* 带引号转义的字符串写入（文本输出用；b_str 是二进制写长度） */
+static void t_qstr(Buf *b, const char *s) {
+    buf_puts(b, "\"");
+    for (const unsigned char *q = (const unsigned char *)s; *q; q++) {
+        if (*q == '"' || *q == '\\') { char e[3] = {'\\', (char)*q, 0}; buf_puts(b, e); }
+        else { char one[2] = { (char)*q, 0 }; buf_puts(b, one); }
+    }
+    buf_puts(b, "\"");
+}
+
+static void states_to_text(const Tag *st, Buf *b) {
+    if (!st || st->t != T_COMPOUND || st->nkeys == 0) return;
+    buf_puts(b, "[");
+    for (int i = 0; i < st->nkeys; i++) {
+        if (i) buf_puts(b, ",");
+        buf_puts(b, st->keys[i]);
+        buf_puts(b, "=");
+        const Tag *v = st->vals[i];
+        if (v->t == T_STRING) t_qstr(b, v->s ? v->s : "");
+        else if (v->t == T_BYTE || v->t == T_SHORT || v->t == T_INT || v->t == T_LONG)
+            buf_printf(b, "%lld", (long long)v->i);
+        else if (v->t == T_FLOAT || v->t == T_DOUBLE) buf_printf(b, "%g", v->d);
+    }
+    buf_puts(b, "]");
+}
+
+/* 一条条目写成一行，能被本程序再读回来 */
+static void entry_to_text(const Entry *e, Buf *b) {
+    if (e->kind == K_ENTITY) { buf_puts(b, "@entity "); buf_puts(b, e->id); }
+    else { buf_puts(b, "@block "); buf_puts(b, e->id); states_to_text(e->states, b); }
+    if (e->haspos) {
+        if (e->rel) buf_printf(b, " ~%g ~%g ~%g", e->x, e->y, e->z);
+        else buf_printf(b, " %g %g %g", e->x, e->y, e->z);
+    }
+    if (e->nbt && e->nbt->t == T_COMPOUND && e->nbt->nkeys) {
+        buf_puts(b, " ");
+        snbt_value(b, e->nbt, -1);
+    }
+    buf_puts(b, "\n");
+}
+
+static char *entries_to_text(const Entries *es) {
+    Buf b = {0};
+    for (int i = 0; i < es->n; i++) entry_to_text(&es->e[i], &b);
+    buf_puts(&b, "");
+    char *out = (char *)malloc((size_t)b.n + 1);
+    if (!out) { free(b.p); return NULL; }
+    if (b.n) memcpy(out, b.p, b.n);
+    out[b.n] = 0;
+    free(b.p);
+    return out;
+}
+
 static void nbt_to_snbt(const Tag *root, Buf *out) {
     snbt_value(out, root, 0);
     buf_puts(out, "\n");
@@ -1830,7 +2388,12 @@ typedef struct {
 /* 读取文本并在内存中生成 .mcstructure；成功返回 0 */
 /* 把已构建好的 Struct 序列化成 .mcstructure */
 static int gen_serialize(Struct *st, int fill_air, GenResult *res) {
+    g_size_err[0] = 0;
     Tag *root = build_structure_nbt(st, fill_air);
+    if (!root) {
+        snprintf(res->err, sizeof(res->err), "%s", g_size_err[0] ? g_size_err : "结构生成失败");
+        return -1;
+    }
     Buf b = {0};
     b_u8(&b, 10);
     b_str(&b, "");
@@ -1851,21 +2414,48 @@ static int generate_from_entries(Entries *es, int spacing, int cols, int fill_ai
     (void)name;
     memset(res, 0, sizeof(*res));
     if (!es || es->n == 0) {
-        snprintf(res->err, sizeof(res->err), "没有可用条目。");
+        snprintf(res->err, sizeof(res->err),
+                 "这段文本里没找到任何物品数据。\n"
+                 "多半是拿到了配置/日志之类的文件（里面没有 Name / Block / Items 这些字段），"
+                 "不是物品文本；换真正的物品 NBT 文本再试。");
         return -1;
     }
     Struct st; memset(&st, 0, sizeof(st));
-    st.pad_up = 1;
     build_struct(es, &st, spacing < 0 ? 0 : spacing, cols < 1 ? 1 : cols);
     for (int i = 0; i < es->n; i++) {
         if (es->e[i].kind == K_ENTITY) res->entities++;
         else if (es->e[i].kind == K_ITEM) { res->blocks++; res->items++; }
-        else res->blocks++;
+        else { res->blocks++; if (es->e[i].id && is_container_block(es->e[i].id)) res->items++; }
     }
-    return gen_serialize(&st, fill_air, res);
+    res->entities = st.ne;
+    int rc = gen_serialize(&st, fill_air, res);
+    free(st.ht);
+    occ_own_free();
+    return rc;
 }
 
 /* 从结构 NBT 标签 1:1 还原 */
+/* 纯指令文本：去掉空行和 # 注释后，每一行都以 / 开头。
+   这种东西里没有「哪个位置摆什么方块」的数据，转不出结构文件，入口就该拒绝。 */
+int looks_like_only_commands(const char *text) {
+    if (!text) return 0;
+    int any = 0;
+    const char *p = text;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '\n') e++;
+        const char *s = p, *t = e;
+        while (s < t && (*s == ' ' || *s == '\t' || *s == '\r')) s++;
+        while (t > s && (t[-1] == ' ' || t[-1] == '\t' || t[-1] == '\r')) t--;
+        if (s < t && *s != '#') {
+            any = 1;
+            if (*s != '/') return 0;
+        }
+        p = (*e) ? e + 1 : e;
+    }
+    return any;
+}
+
 static int generate_from_struct_tag(Tag *sroot, GenResult *res) {
     memset(res, 0, sizeof(*res));
     Struct st; memset(&st, 0, sizeof(st));
@@ -1875,7 +2465,10 @@ static int generate_from_struct_tag(Tag *sroot, GenResult *res) {
     }
     res->blocks = st.nb;
     res->entities = st.ne;
-    return gen_serialize(&st, 1, res);   /* 结构文本还原时空气写成 palette 里的 air */
+    int rc = gen_serialize(&st, 1, res);   /* 结构文本还原时空气写成 palette 里的 air */
+    free(st.ht);
+    occ_own_free();
+    return rc;
 }
 
 /* 读取文本并在内存中生成 .mcstructure；成功返回 0 */
@@ -1891,7 +2484,7 @@ static int generate_from_text(const char *text, int spacing, int cols, int fill_
         parse_text(text, &es);
         if (es.n == 0) {
             entries_free(&es);
-            snprintf(res->err, sizeof(res->err), "没有识别到可用内容。请确认文本是 NBT 预设（{...}）、结构 NBT 文本或 /setblock、/summon 指令。");
+            snprintf(res->err, sizeof(res->err), "这不是 NBT 文本：没有可生成的内容。请粘 NBT 预设（{...}）或结构 NBT 文本；游戏指令请直接在游戏里执行。");
             return -1;
         }
         merge_items_into_chests(&es);
@@ -1912,8 +2505,8 @@ static int generate_from_text(const char *text, int spacing, int cols, int fill_
                  (unsigned)rand(), (unsigned)(rand() & 0xffff), (unsigned)(rand() & 0xfff),
                  (unsigned)((rand() & 0x3fff) | 0x8000), (unsigned)rand(), (unsigned)(rand() & 0xffff));
         snprintf(manifest, sizeof(manifest),
-                 "{\n  \"format_version\": 2,\n  \"header\": {\n    \"name\": \"zhcai structure - %s\",\n"
-                 "    \"description\": \"Generated from text. Use /structure load %s ~ ~ ~\",\n"
+                 "{\n  \"format_version\": 2,\n  \"header\": {\n    \"name\": \"NBT文本互转结构文件 · %s\",\n"
+                 "    \"description\": \"用 /structure load %s ~ ~ ~ 加载；由 NBT文本互转结构文件 生成\",\n"
                  "    \"uuid\": \"%s\",\n    \"version\": [1, 0, 0],\n    \"min_engine_version\": [1, 16, 0]\n  },\n"
                  "  \"modules\": [\n    { \"type\": \"data\", \"uuid\": \"%s\", \"version\": [1, 0, 0] }\n  ]\n}\n",
                  name, name, uuid1, uuid2);
@@ -1927,6 +2520,51 @@ static int generate_from_text(const char *text, int spacing, int cols, int fill_
         free(zf[0].data);
     }
     return 0;
+}
+
+
+/* ---------------- .mcpack：一个包塞多个结构，装一次就能一直用 ---------------- */
+typedef struct { char name[128]; unsigned char *data; size_t len; } PackItem;
+
+static void uuid4(char *out, size_t n) {
+    unsigned int a = (unsigned)rand(), b = (unsigned)rand(), c = (unsigned)rand(), d = (unsigned)rand();
+    snprintf(out, n, "%08x-%04x-4%03x-%04x-%08x%04x",
+             a, b & 0xffff, c & 0xfff, (unsigned)((d & 0x3fff) | 0x8000), (unsigned)rand(), (unsigned)(rand() & 0xffff));
+}
+
+/* 生成一个只含 structures/ 的基岩版数据包（.mcpack），版本从 1.16 到最新都能读 */
+static void mcpack_build(const char *title, const PackItem *items, int n, Buf *out) {
+    char uuid1[64], uuid2[64], t[300], h[400];
+    uuid4(uuid1, sizeof(uuid1));
+    uuid4(uuid2, sizeof(uuid2));
+    /* 名字太长就把标题截到 120 字节（按 UTF-8 边界，不切半个汉字） */
+    size_t tl = title ? strlen(title) : 0;
+    if (tl > 120) { tl = 120; while (tl && ((unsigned char)title[tl] & 0xC0) == 0x80) tl--; }
+    snprintf(t, sizeof(t), "%.*s", (int)tl, title ? title : "pack");
+    snprintf(h, sizeof(h), "NBT文本互转结构文件 · %s", t);
+
+    Buf man = {0};
+    buf_puts(&man, "{\n  \"format_version\": 2,\n  \"header\": {\n    \"name\": \"");
+    buf_puts(&man, h);
+    buf_puts(&man, "\",\n    \"description\": \"用 /structure load 结构名 ~ ~ ~ 加载；由 NBT文本互转结构文件 生成\",\n    \"uuid\": \"");
+    buf_puts(&man, uuid1);
+    buf_puts(&man, "\",\n    \"version\": [1, 0, 0],\n    \"min_engine_version\": [1, 16, 0]\n  },\n  \"modules\": [\n    { \"type\": \"data\", \"uuid\": \"");
+    buf_puts(&man, uuid2);
+    buf_puts(&man, "\", \"version\": [1, 0, 0] }\n  ]\n}\n");
+
+    ZFile *zf = (ZFile *)calloc((size_t)n + 1, sizeof(ZFile));
+    if (!zf) { free(man.p); return; }
+    snprintf(zf[0].name, sizeof(zf[0].name), "manifest.json");
+    zf[0].data = man.p;
+    zf[0].len = man.n;
+    for (int i = 0; i < n; i++) {
+        snprintf(zf[i + 1].name, sizeof(zf[i + 1].name), "structures/%s.mcstructure", items[i].name);
+        zf[i + 1].data = items[i].data;
+        zf[i + 1].len = items[i].len;
+    }
+    zip_build(zf, n + 1, out);
+    free(zf[0].data);
+    free(zf);
 }
 
 /* ========================================================================
